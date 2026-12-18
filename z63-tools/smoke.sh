@@ -34,7 +34,7 @@
 # module lifecycle desynchronises before it reaches the frontier, so the
 # frontier is recorded with it set.
 #
-#   LOADER=../nikon/out/z63/rtos/eg_z63_0x40000000.bin \
+#   LOADER=../nikon/out/z63/rtos/<eg-image.bin> \
 #   SNOR_USER=snor_user.bin \
 #       z63-tools/smoke.sh <components-dir> [seconds]
 set -e

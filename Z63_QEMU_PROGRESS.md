@@ -52,7 +52,7 @@ loader band / 真机 SNOR 启动记录提供；当前输入里没有。
 释放置位后直接返回，不再做 `0xa07800000` 的交接；这是独立的 QEMU 逻辑
 问题，修它之前 Linux 仍不会从 `li-image=` 启动。
 
-### 0.0.4 NLoader smoke（`eg200_nloader_code.bin`）
+### 0.0.4 NLoader smoke（`<eg-image.bin>`）
 
 镜像是 88,830,365 B 的完整 EG 镜像，前 0x40000 字节与 `<eg-image.bi>`
 相同；差异集中在 `0x40001..0x63c88`（NLoader/code hook 区）和少量数据。
@@ -86,7 +86,7 @@ ADC 通道 1 = `0x3af`）热提示消失，但 M 档无 live view，屏幕为黑
 .\build\qemu-system-aarch64.exe -machine `
   nikon-z63,snor-user=snor_user.bin,body-resume=on,`
   mcu-image=<mcu-image.bi>,gfx-skip-unmodelled=on,power-off=continue `
-  -cpu cortex-a53 -smp 4,maxcpus=5 -bios <...>\eg200_nloader_code.bin `
+  -cpu cortex-a53 -smp 4,maxcpus=5 -bios <...>\<eg-image.bin> `
   -serial file:nloader-final-serial.log -display none `
   -qmp tcp:127.0.0.1:4503,server=on,wait=off
 ```
@@ -138,7 +138,7 @@ ADC 通道 1 = `0x3af`）热提示消失，但 M 档无 live view，屏幕为黑
 
 ```
 <path> -l -c '
-  cd /c/WorkSpace/qemu-z63 &&
+  cd <workspace> &&
   export PATH=/mingw64/bin:/usr/bin:/bin &&
   ./configure --target-list=aarch64-softmmu --enable-plugins --disable-docs \
       --disable-werror --disable-gtk --disable-sdl --disable-vnc \
@@ -287,7 +287,7 @@ README 里"boots to its GUI"那次测量用的输入是：`loader=` 的 1.4 MB
 装载带 + 一份**真机 SNOR body** + 灌好 `li` 的 NAND。本机三样里只有
 最后一样能自己造（本轮已做）。另外两样：
 
-* `loader_0x40000000-0x40160000.bin`：只存在于 NOR dump，升级包里没有；
+* `<loader-image.bin>`：只存在于 NOR dump，升级包里没有；
   `docs/serial-nor-resources.md` 已写明那张分区表里它不在 `eg`/`li` 内。
 * 真机 SNOR body：逐机、不在升级包、真机 `0xF032` 又读不到
   （blocklist 覆盖 `0x45980000`）。
@@ -349,14 +349,14 @@ Z63_STM32: SYSRESETREQ at pc=0x08051a64 -> MCU-local reset (not a machine reset)
   <eg-image.bi>  736cea…1c47fda
   <mcu-image.bi>  411498…1ee56
   <li-image.bi>  77befe…7ae0b7
-  vr2010_010000.bi  98bbe4…9f56
+  <firmware-image.bi>  98bbe4…9f56
 ```
 
 四个文件的 SHA-256 与 `SHA256SUMS` 逐条比对通过。
 
 ### 4.0b NAND 路线的现状
 
-`nand_provision.py` 仍需要 `--loader loader_0x40000000-0x40160000.bin`
+`nand_provision.py` 仍需要 `--loader <loader-image.bin>`
 （0x160000 = 1,441,792 字节），这个文件在本机不存在——既不在升级包里，
 也不在 NOR dump 里（`docs/serial-nor-resources.md` 已写明）。如果以后要走
 NAND 路线，仍需先取得它；但 §4.0 的 `li-image` 路线已经绕开这一步。

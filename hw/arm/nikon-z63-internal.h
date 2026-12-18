@@ -930,8 +930,8 @@ void z63_stop_write(const char *block, hwaddr addr, unsigned size,
 /* component: it is mask ROM inside the SoC. Searched and ruled out    */
 /* the three other members of the same container -- <mcu-image.bi>   */
 /* opens with a table whose entries are 0x080200xx values and does not */
-/* decode as AArch64 at 0x1000, vr2010_010000.bi carries a NikonBVR    */
-/* magic at +8, _tpj01_0210.bin opens with a jump table -- none of them */
+/* decode as AArch64 at 0x1000, <firmware-image.bi> carries a NikonBVR    */
+/* magic at +8, <firmware-image.bin> opens with a jump table -- none of them */
 /* is this page. A runtime dump cannot supply it either; nothing reads */
 /* it back.                                                            */
 /*                                                                     */
