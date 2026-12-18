@@ -1,0 +1,29 @@
+* {box-sizing:border-box;user-select:none;-webkit-user-select:none}
+body {margin:0;display:grid;grid-template-columns:minmax(0,1fr) clamp(182px,19vw,232px);height:100vh;background:#090a0c;color:#f1f2f4;font:14px system-ui;overflow:hidden}
+main {position:relative;display:grid;place-items:center;min-width:0;container-type:size}
+canvas {display:block;width:min(100cqw,150.1466cqh);height:auto;touch-action:none}
+#note,#toasts {position:absolute;color:#ccc;pointer-events:none}
+#note:not(:empty),.toast {background:#16181bf5;padding:12px 20px;border-radius:10px}
+#toasts {bottom:12px;left:12px}
+.touchdot {position:absolute;width:20px;height:20px;transform:translate(-50%,-50%);border-radius:50%;border:2px solid #ffda44;pointer-events:none}
+aside {background:#1a1c20;border-left:1px solid #34363b;display:flex;flex-direction:column;justify-content:center;gap:clamp(12px,4vh,34px);padding:0 9%}
+button {font:600 14px system-ui;letter-spacing:.04em;color:inherit;background:#31343a;border:1px solid #45484f;border-radius:10px;cursor:pointer;height:clamp(36px,7vh,48px);padding:0}
+button:disabled {opacity:.42;cursor:default}
+button:enabled:hover {background:#42454d}
+button:focus-visible {outline:2px solid #ffda44}
+button:enabled:active,button.held,.mode button[aria-pressed=true] {color:#17181a;background:#ffd342}
+.pair,.mode {display:grid;grid-template-columns:1fr 1fr;gap:9px}
+.mode {padding:4px;background:#0e1013;gap:3px;border-radius:12px}
+.mode button {height:clamp(30px,6vh,40px);border:0;background:transparent;border-radius:8px}
+em {font:italic bold 20px Georgia}
+.pad {width:min(100%,36vh);aspect-ratio:1;align-self:center;position:relative;border-radius:50%;background:linear-gradient(#393d44,#2a2d32);box-shadow:0 0 0 1px #484b52,0 3px 7px #101113}
+.pad button {position:absolute;display:grid;place-items:center;width:33.33%;height:33.33%;border-radius:50%;background:transparent;border:0}
+.pad [data-key=ok] {left:33.33%;top:33.33%;box-shadow:0 0 0 4px #191b1e;background:#41444b;font-size:16px}
+.pad button:not([data-key=ok])::before {content:"";width:10px;height:10px;border:solid currentColor;border-width:2px 2px 0 0;transform:rotate(var(--angle))}
+[data-key=left] {top:33.33%;left:0;--angle:-135deg}
+[data-key=right] {top:33.33%;right:0;--angle:45deg}
+[data-key=up] {left:33.33%;top:0;--angle:-45deg}
+[data-key=down] {left:33.33%;bottom:0;--angle:135deg}
+.pad button.held,.pad button:active {background:#ffd342;color:#121212}
+#restart {background:transparent;color:#bbc0ca;height:36px;font-size:13px}
+#restart:hover {background:#303339;color:white}

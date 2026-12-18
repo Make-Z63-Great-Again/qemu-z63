@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Z 6III</title>
+  <link rel="stylesheet" href="./src/style.css">
+</head>
+<body>
+  <main><canvas width="1024" height="682" aria-label="相机屏幕"></canvas><div id="note">正在启动…</div></main>
+  <aside>
+    <div class="mode"><button id="photo" aria-pressed="true">照片</button><button id="video" aria-pressed="false">视频</button></div>
+    <div class="pair"><button data-key="menu" title="菜单 · M">MENU</button><button data-key="i" title="快捷菜单 · I"><em>i</em></button></div>
+    <div class="pad">
+      <button data-key="up" aria-label="上"></button>
+      <button data-key="left" aria-label="左"></button>
+      <button data-key="ok" title="确定 · 回车">OK</button>
+      <button data-key="right" aria-label="右"></button>
+      <button data-key="down" aria-label="下"></button>
+    </div>
+    <div class="pair"><button data-key="disp" title="切换显示 · D">DISP</button><button data-key="half" title="半按快门 · 空格">半按</button></div>
+    <button id="restart" title="重新启动模拟器">↻　重启</button>
+  </aside>
+  <div id="toasts" role="alert"></div>
+  <script type="module" src="./src/app.ts"></script>
+</body>
+</html>
