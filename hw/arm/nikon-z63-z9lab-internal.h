@@ -1820,6 +1820,7 @@ bool get_engine1543_capture_control_model(Object *obj, Error **errp);
 void set_engine1543_capture_control_model(Object *obj, bool value,
                                                  Error **errp);
 bool engine1543_capture_ready(NikonZ9State *s, unsigned j);
+bool z63_engine1543_standby_ready(NikonZ9State *s, unsigned j);
 bool engine1543_video_ready(NikonZ9State *s, unsigned j);
 bool get_engine1543_video_control_model(Object *obj, Error **errp);
 void set_engine1543_video_control_model(Object *obj, bool value, Error **errp);
