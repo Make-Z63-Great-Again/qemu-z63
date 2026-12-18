@@ -8,7 +8,7 @@
  * 0x15496000 / 0x15497000 / 0x15498000.
  *
  * Reversed from the decrypted factory RTOS image <eg-image.bi>
- * (sha256 736ceaac...1c47fda). Every behaviour below cites the firmware VA
+ * (sha256 <hash>). Every behaviour below cites the firmware VA
  * that establishes it; file offset = VA - 0x40160000, and .data VAs map to
  * file offset 0x5099000 + (VA - 0xA02808000). The full register map, the
  * evidence for the identification, the reachability analysis and everything

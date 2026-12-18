@@ -7,7 +7,7 @@
  * Nikon Z 6III (EXPEED 7) research machine -- display band, 0x15400000+.
  *
  * Reversed from the decrypted factory RTOS image <eg-image.bi>
- * (sha256 736ceaac...1c47fda). Every behaviour below cites the firmware VA
+ * (sha256 <hash>). Every behaviour below cites the firmware VA
  * that establishes it; file offset = VA - 0x40160000. The full recovered
  * register map, including the parts this file deliberately refuses, is in
  * docs/display-registers.md -- read that before extending this.

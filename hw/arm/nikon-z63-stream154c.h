@@ -17,8 +17,8 @@
  *
  * The register set came from z63-tools/make_window.py (--const-window,
  * 0x40c2e800-0x40c30c00 of `<eg-image.bi>`, md5
- * b024ec7148e24ec0493e27d4d0f20b0e, read through `z63_eg.elf`, md5
- * 0fedcc0523da1dac8127a8010ccf978b): 39 materialised constants in
+ * <hash>, read through `<reverse-db.elf>`, md5
+ * <hash>): 39 materialised constants in
  * [0x154c0000, 0x154c0c00) from 21 functions, folded here to one channel
  * (the generator lists them absolute; 0x404 and 0x528..0x558 are channel
  * 1's +0x004 and +0x128..+0x158). Added by hand, because this image indexes

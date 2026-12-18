@@ -19,8 +19,8 @@
  * TENC and TDEC: sub_40C74D70 sets bit 0 of +0x00 (pc 0x40c74d94).
  *
  * The register set, from `<eg-image.bi>` (md5
- * b024ec7148e24ec0493e27d4d0f20b0e) read through `z63_eg.elf` (md5
- * 0fedcc0523da1dac8127a8010ccf978b). Both blocks are driven by the same
+ * <hash>) read through `<reverse-db.elf>` (md5
+ * <hash>). Both blocks are driven by the same
  * code with the base chosen per device -- sub_40C71E68 switches on the
  * device id and builds a different base in each case before a shared
  * body -- so one layout is applied to both:

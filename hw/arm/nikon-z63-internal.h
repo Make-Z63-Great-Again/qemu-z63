@@ -1293,7 +1293,7 @@ extern const MemoryRegionOps z63_cpustat_ops;
 /* ------------------------------------------------------------------ */
 /* The LI (Linux) payload                                              */
 /*                                                                     */
-/* `li2010_*.bi` is not a flat image, it is a container:                */
+/* `<li-image.bi>` is not a flat image, it is a container:                */
 /*                                                                     */
 /*   0x000  "NISI"                       magic                          */
 /*   0x010  u32 count = 4                followed by "0200i1"           */

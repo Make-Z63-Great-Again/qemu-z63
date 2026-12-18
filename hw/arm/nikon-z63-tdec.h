@@ -18,8 +18,8 @@
  * line; what the pair does is not known, the names are the image's.
  *
  * The register set, from `<eg-image.bi>` (md5
- * b024ec7148e24ec0493e27d4d0f20b0e) read through `z63_eg.elf` (md5
- * 0fedcc0523da1dac8127a8010ccf978b):
+ * <hash>) read through `<reverse-db.elf>` (md5
+ * <hash>):
  *
  *   - 39 offsets from z63-tools/make_window.py (descriptor base at +8);
  *   - added by hand: +0x120..+0x15c, +0x220..+0x25c, +0x320..+0x35c, the

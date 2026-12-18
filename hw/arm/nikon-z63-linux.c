@@ -416,7 +416,7 @@ void z63_machine_class_init(ObjectClass *oc, const void *data)
                                   z63_prop_get_li_image,
                                   z63_prop_set_li_image);
     object_class_property_set_description(oc, "li-image",
-        "The li2010_*.bi container to place in the Linux window at reset. "
+        "The <li-image.bi> container to place in the Linux window at reset. "
         "Members are identified by content and the device tree is patched "
         "with the initramfs range before it is written; no CPU is started. "
         "Nothing is fabricated: an unrecognised container is a fatal error.");

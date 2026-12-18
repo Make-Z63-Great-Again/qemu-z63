@@ -345,11 +345,11 @@ Z63_STM32: SYSRESETREQ at pc=0x08051a64 -> MCU-local reset (not a machine reset)
 本轮已确认可以直接用的固件（SHA-256 与 `SHA256SUMS` 全部吻合）：
 
 ```
-<workspace> Studio\90_work\lanes\nikon-parse\z63-fwkey\extracted\
-  <eg-image.bi>  736cea…1c47fda
-  <mcu-image.bi>  411498…1ee56
-  <li-image.bi>  77befe…7ae0b7
-  <firmware-image.bi>  98bbe4…9f56
+<workspace>
+  <eg-image.bi>  <hash>
+  <mcu-image.bi>  <hash>
+  <li-image.bi>  <hash>
+  <firmware-image.bi>  <hash>
 ```
 
 四个文件的 SHA-256 与 `SHA256SUMS` 逐条比对通过。

@@ -8,7 +8,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
  * This file is qemu/nikon-z9-lab.c from ../zr-qemu (WonderLantern's shared
- * EXPEED 7 bring-up board; GPL-2.0-or-later), sha256 d1094a009d55f9fe2edeb96bf8a50be757d6ff302781eeac2de93d181741c736,
+ * EXPEED 7 bring-up board; GPL-2.0-or-later), sha256 <hash>,
  * written by z63-tools/import_z9lab.py with the edits that script lists:
  * a plain object instead of a machine, a compat flag that turns its strict
  * stop into a reported miss, its CPU-patch lines removed, and an attachment

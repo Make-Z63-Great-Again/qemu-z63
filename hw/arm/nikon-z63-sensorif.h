@@ -9,13 +9,13 @@
  *
  * Which image this was read from
  * ------------------------------
- * `<eg-image.bi>`, md5 b024ec7148e24ec0493e27d4d0f20b0e -- the file this
- * board loads at 0x40160000. The matching IDA database is `z63_eg.elf`
- * (md5 0fedcc0523da1dac8127a8010ccf978b), and every code address below was
+ * `<eg-image.bi>`, md5 <hash> -- the file this
+ * board loads at 0x40160000. The matching IDA database is `<reverse-db.elf>`
+ * (md5 <hash>), and every code address below was
  * taken from it and cross-checked against the raw bytes of the .bi.
  *
  * This matters more than it looks. There is a second EXPEED 7 database for a
- * different image, `vr2070.elf`, whose register layout is nearly identical
+ * different image, `<reverse-db.elf>`, whose register layout is nearly identical
  * and in which most functions sit at the same addresses -- but not all of
  * them, and its data layout differs: it puts the record table described
  * below at 0x4164bf18, where the shipped image has code. Reading the shipped

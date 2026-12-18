@@ -18,8 +18,8 @@
  * not known; the name is the image's.
  *
  * The register set, from `<eg-image.bi>` (md5
- * b024ec7148e24ec0493e27d4d0f20b0e) read through `z63_eg.elf` (md5
- * 0fedcc0523da1dac8127a8010ccf978b), the driver 0x40c30b5c-0x40c312bc:
+ * <hash>) read through `<reverse-db.elf>` (md5
+ * <hash>), the driver 0x40c30b5c-0x40c312bc:
  *
  *   - 41 offsets from z63-tools/make_window.py (descriptor base at +8);
  *   - added by hand, because the driver computes them in loops that no
