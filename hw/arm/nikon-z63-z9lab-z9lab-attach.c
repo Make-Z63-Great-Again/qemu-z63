@@ -4076,7 +4076,9 @@ char *get_engine1543_control_state(Object *obj, Error **errp)
         g_string_append_printf(out, "%s{\"base\":%u,\"ready\":%s,\"config_valid\":%u,"
             "\"buffer_valid\":\"%016" PRIx64 "\",\"active\":%s,\"held\":%s,"
             "\"starts\":%" PRIu64 ",\"stops\":%" PRIu64 ",\"holds\":%" PRIu64 ",\"latched\":{",
-            j ? "," : "", engine1542_bases[j + 10], engine1543_ready(s, j) ? "true" : "false",
+            j ? "," : "", engine1542_bases[j + 10],
+            (engine1543_ready(s, j) || z63_engine1543_standby_ready(s, j))
+                ? "true" : "false",
             s->engine1543_valid[j], s->engine1543_buffer_valid[j],
             s->engine1543_active[j] ? "true" : "false", s->engine1543_held[j] ? "true" : "false",
             s->engine1543_starts[j], s->engine1543_stops[j], s->engine1543_holds[j]);
