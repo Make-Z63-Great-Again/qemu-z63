@@ -34,6 +34,16 @@ Nikon Z6III 的 QEMU 仿真器（`nikon-z63` 机器模型）与配套工具、�
 
 ## 常用命令
 
+### 冷启动工具
+
+tools/qemu-coldboot.ps1 使用仓库内 z63-tools/fenestra_flow.py，并从环境变量读取 QEMU 和私有夹具位置。先设置 FENESTRA_QEMU、FENESTRA_FIXTURES，必要时设置 FENESTRA_PYTHON、FENESTRA_FLOW 和 FENESTRA_QEMU_LOCK，再运行：
+
+    & .\tools\qemu-coldboot.ps1 -Pkg <package-dir>
+    & .\tools\qemu-coldboot.ps1 -Pkg <package-dir> -Scenario module-fault-recovery
+    & .\tools\qemu-coldboot.ps1 -Pkg <package-dir> -InjectAppReady -Master 0
+
+依赖安装和结果判定见 tools/README-qemu-coldboot.md。QEMU、夹具、运行目录和生成的虚拟盘均留在仓库外。
+
 ```powershell
 # 生成真机同款 MBR+FAT32 卡镜像（纯 Python，不需要 QEMU）
 python -B z63-tools\fenestra_flow.py card --out <card.raw> --boot <BOOT.BIN> --port <P_*.BIN> --wlm <a.wlm> --layout plugins
