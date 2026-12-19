@@ -1,1 +1,4 @@
+/.local/
+/build/
+.DS_Store
 AGENTS.host.md
