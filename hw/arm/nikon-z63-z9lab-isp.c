@@ -3572,6 +3572,24 @@ bool engine1543_capture_ready(NikonZ9State *s, unsigned j)
  * rule pinned to that original request, not a physical EXPEED specification.
  * The two alternating header pairs refer to an internal stream; never alias
  * them to RAM or reuse the finite-photo RAM-to-NV16 completion producer. */
+/*
+ * Z 6III C2.00 uses bank 1 for the video standby header. The driver
+ * programs +0x04/+0x08/+0x0c/+0x10 and four rows of two address pairs,
+ * then sub_40C26A3C sets the low control bits to START at 0x40c26a48.
+ * The header addresses are internal stream tokens. Standby only needs
+ * the control state and the existing live-view timing.
+ */
+bool z63_engine1543_standby_ready(NikonZ9State *s, unsigned j)
+{
+    const uint32_t *c = s->engine1542_config[11];
+
+    return s->compat && !s->video_raw_transport_model && j == 1 &&
+           s->engine1543_valid[j] == 15 &&
+           s->engine1543_buffer_valid[j] == UINT64_C(0x000f000f000f000f) &&
+           (c[1] & 0x100) && c[2] == 0x302 && c[3] == 0 && c[4] == 0x29 &&
+           !s->capture_nv16_requested && !s->engine1542_pending[11];
+}
+
 bool engine1543_video_ready(NikonZ9State *s, unsigned j)
 {
     if (!s->engine1543_video_control_model || !s->engine1543_capture_control_model || j != 1) {
@@ -3685,7 +3703,8 @@ bool engine1543_control_write(NikonZ9State *s, unsigned i,
     unsigned j = i - 10, mode = value & 3;
     bool current_video = engine1543_video_ready(s, j);
     bool retained_video = mode==1 && !current_video && engine1543_retained_video_start(s,j,value);
-    bool video = current_video || retained_video;
+    bool standby_video = value == 0x101 && z63_engine1543_standby_ready(s, j);
+    bool video = current_video || retained_video || standby_video;
     bool rearm = mode == 3 && !video && s->engine1543_active[j] && capture_stream_can_rearm(s, j);
     /* z63-still-capture: the still's instance ends each capture held (2)
      * and is never stopped (0); held, it has stopped at its frame boundary,
@@ -3693,7 +3712,8 @@ bool engine1543_control_write(NikonZ9State *s, unsigned i,
      * narrower case of the same thing and is left as it is. */
     bool z63_rearm = s->z63_still && mode == 3 && s->engine1543_held[j];
     if (value & ~0x103u ||
-        (mode == 1 && ((!engine1543_ready(s, j) && !retained_video) || s->engine1543_active[j])) ||
+        (mode == 1 && ((!engine1543_ready(s, j) && !retained_video &&
+                        !standby_video) || s->engine1543_active[j])) ||
         (mode == 3 && s->engine1543_active[j] && !rearm && !z63_rearm)) {
         unknown_access(s, addr, value, 4, true);
         return true;
@@ -3718,7 +3738,10 @@ bool engine1543_control_write(NikonZ9State *s, unsigned i,
         s->engine1543_starts[j]++;
         if (current_video) { s->engine1543_video_program_known=true; }
         if (retained_video) { s->engine1543_retained_starts++; }
-        if (s->video_raw_transport_model && j==1 && video) { s->video_raw_ring_latched=false; }
+        if (s->video_raw_transport_model && j == 1 &&
+            (current_video || retained_video)) {
+            s->video_raw_ring_latched = false;
+        }
         if (s->raw_pipeline_model && j == 0) {
             s->raw_pipeline_row = 0;
             s->raw_pipeline_bank = s->engine1542_config[i][2] & 1;

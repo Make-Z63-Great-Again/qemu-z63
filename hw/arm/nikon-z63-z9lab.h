@@ -185,6 +185,8 @@ static const char z63_z9lab_default_props[] =
     "primary-d980-channel-boundary-model=on;"
     "primary-capture-direct-stop-model=on;"
     "engine1543-capture-control-model=on;"
+    /* C2.00 sub_40CBF95C selects 7, then 3, and polls each command. */
+    "video-peripheral-control-model=on;"
     "engine15e2-config-model=on;"
     "engine153-config-model=on;"
     "engine153-inplace-identity-model=on;"

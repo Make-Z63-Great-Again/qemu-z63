@@ -1963,6 +1963,13 @@ void z63_z9lab_boundary_tick(void *opaque)
     }
     z63_z9lab_150c_frame_end(b);
     z63_z9lab_150c_path2_end(b);
+    /* Deliver the standby header's frame boundary through RSZ INTID 0x6a.
+     * The driver's read/W1C at 0x40c26a2c owns the pending bit. */
+    if (s->engine1543_active[1] && !s->engine1543_held[1] &&
+        z63_engine1543_standby_ready(s, 1)) {
+        s->engine1542_pending[11] = 1;
+        raw_pipeline_irq_update(s);
+    }
     b->deliveries++;
     timer_mod(b->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + b->period_ns);
 }
