@@ -74,3 +74,14 @@ python -B <fenestra-z6iii>\tools\check_public_export.py   # 在本仓库根目�
 
 - `z63-tools/fenestra_flow.py run` 依赖 `nikon-z63` 机器的 `plugin-store` QOM 属性（`-machine plugin-store=<file>`），该属性只在 `feat/real-camera-parity` 分支的 `hw/` 里实现；**本仓库现有 `hw/` 暂不支持**，`run` 子命令在本仓库模型上跑不通，来源待项目主人确认。`install` / `check` / `revert` / `card` 不依赖 QEMU，可用。
 - `run-z63.sh` 的 `EG` 默认值是脱敏后留下的占位符，不设 `EG` 环境变量时无法启动，必须显式 `EG=<原厂镜像> ./run-z63.sh`。
+
+## Collaboration rules
+
+- Use a branch named `<topic>-<yyyymmdd>` from the current `main` or the explicitly documented dependency branch. Keep one theme per pull request.
+- PR descriptions must include background, changed files and behavior, validation (QEMU and/or real camera), and known limitations.
+- Run `tools/check_public_export.py` or this repository's documented public sanitization check before pushing, and require zero findings. Never include `out/`, logs, local absolute paths, private keys, or factory images.
+- Never push `main`, force-push another developer's branch, or merge a pull request. Maintainers decide review and merge.
+- Commit messages use `<type>(<scope>): <imperative summary>`, for example `fix(port): bound APP_READY retry`.
+- Safety rules are mandatory: never write camera Flash, NOR, NAND, or NVM. No card I/O before APP_READY. New features default off. QEMU and host evidence must be labeled separately from real-camera acceptance.
+- Repository roles are separate. `fenestra-z6iii` contains source, Port, Core, and WLM modules. `fenestra-devtools` contains the host debug bridge and deployment tooling. `qemu-z63` contains the offline emulator and fixtures. `Z63-Ultra` contains the public project portal and status documents.
+- Machine-specific paths and credentials belong in the gitignored `AGENTS.host.md`, never in tracked files.
