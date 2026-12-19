@@ -3,9 +3,9 @@
 One QEMU cold boot of a Fenestra Z6III card package; exit 0 = pass.
 .DESCRIPTION
 Builds a private virtual card from <Pkg>\FENESTRA, boots it once in the Z6III
-QEMU model (serialized by C:\WorkSpace\Z63-Ultra\qemu.lock) and prints
+QEMU model (serialized by FENESTRA_QEMU_LOCK) and prints
 phase/stage/result/ready plus whatever the guest wrote back to the card
-(BOOTDIAG.TXT, LOADTIME.TXT, GATE.CFG). Never touches a physical card, E:\,
+(BOOTDIAG.TXT, LOADTIME.TXT, GATE.CFG). Never touches a physical card or physical drive,
 Flash, NOR, NAND or NVM: the card is a file under <Work>.
 Pass = phase 4 and result 0.
 #>

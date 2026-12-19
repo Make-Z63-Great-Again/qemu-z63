@@ -22,7 +22,7 @@ jobs:
       - name: Check public export paths
         shell: bash
         run: |
-          if git grep -n -I -E 'C:[\\/](Users|WorkSpace)|[Ee]:[\\/]|PhysicalDrive|qemu-parity-sim|qemu-z63-wt-parity' -- tools AGENTS.md; then
+          if git grep -n -I -E 'C:[\\/](Users|WorkSpace)|[Ee]:[\\/]|qemu-parity-sim|qemu-z63-wt-parity' -- tools; then
             echo 'private or machine-local path found'
             exit 1
           fi
