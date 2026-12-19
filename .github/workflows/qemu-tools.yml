@@ -10,13 +10,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - name: Compile Python tools
         run: python -B -m py_compile tools/qemu-coldboot.py z63-tools/fenestra_flow.py
       - name: Check patch whitespace
-        run: git diff --check HEAD^ HEAD
+        run: git diff --check origin/main...HEAD
       - name: Check public export paths
         shell: bash
         run: |
