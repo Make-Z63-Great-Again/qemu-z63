@@ -1,14 +1,25 @@
 #!/usr/bin/env python3
 """One QEMU cold boot of a Fenestra card package directory (virtual card only).
 
-Reuses z63-tools/fenestra_flow.py for install/run and its LFN
-helpers so the machine model and the ctrl/port_state probe stay single-sourced.
-Prints one JSON summary; exit 0 only when phase==4 and result==0.
+Reuses z63-tools/fenestra_flow.py for install/card helpers and the QMP probe.
+Prints one JSON summary; exit 0 only when phase==4, result==0 and the guest
+serial log has no exception.
 
---inject-app-ready: after READY, call the stock Sysc system_dispatch(message
-{event=0x14 APP_READY}, sync=1) from QEMU's gdbstub. Port.c only runs the
-APP_READY branch (BOOTDIAG app_ready/menu_install, menu_install) when the
-stock RTOS dispatches that event, which the QEMU model never does by itself.
+The default virtual card is exFAT (the format real CFexpress cards use). The
+stock directory-next code only returns long names from exFAT entries; on a
+FAT32 card it skips 0x0F LFN entries and reports 8.3 short names, so Port's
+catalog only accepts the three short-named .wlm files. Use --fs fat32 to build
+the old FAT32 card for comparison.
+
+--inject-app-ready: after READY (phase==4), wait for CPU0 to reach its idle WFI
+loop, then write {event=0x14 APP_READY} into the control page alias and call
+the stock Sysc system_dispatch(msg, sync=1) from that idle context through
+QEMU's gdbstub. Port.c only runs its APP_READY branch when the stock RTOS
+dispatches that event; the QEMU model does not do that by itself. The call
+uses CPU0's own idle stack and a return breakpoint, restores registers and
+detaches with "D;1", then lets the guest run so card writes land. For the
+d7f5a02 baseline this exposes the #29 fault as a serial Data abort
+(FAR=0x70001008, X24=0x401701c8); fixed packages complete without exceptions.
 --master N: additionally call fx_z63_fenestra_gate_set_master(state, N), the
 exact call the Fenestra menu master row makes (N=0 must rewrite GATE.CFG).
 """
@@ -16,6 +27,7 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import shutil
 import socket
 import struct
@@ -34,6 +46,9 @@ FIXTURES = Path(os.environ["FENESTRA_FIXTURES"]) if os.environ.get("FENESTRA_FIX
 QEMU = Path(os.environ["FENESTRA_QEMU"]) if os.environ.get("FENESTRA_QEMU") else None
 CTRL = 0x401ff000            # boot control page (phase, gate, port_state ptr, alias_va)
 STOCK_DISPATCH = 0x40d66ef0  # Sysc system_dispatch(message, sync); hooked by the loader
+IDLE_PC = 0x40190bd8         # CPU0 idle task WFI (x30=0x40190b80)
+APP_READY_EVENT = 0x14       # stock Sysc APP_READY event id
+MSG_OFFSET = 0x900           # message scratch area above the ctrl page alias
 PART_LBA = 63
 
 
@@ -47,7 +62,7 @@ def load_flow():
 
 
 def fat32_files(image_path, part_lba=PART_LBA):
-    """{dir/name: bytes} of everything on the virtual card, via pyfatfs."""
+    """{dir/name: bytes} of everything on a FAT virtual card, via pyfatfs."""
     fs = PyFatFS(str(image_path), offset=part_lba * 512, read_only=True)
     out = {}
     try:
@@ -58,6 +73,16 @@ def fat32_files(image_path, part_lba=PART_LBA):
     finally:
         fs.close()
     return out
+
+
+def card_files(image_path, part_lba=PART_LBA, flow=None):
+    """Read back a virtual card, picking the reader from the boot sector."""
+    with open(image_path, "rb") as f:
+        f.seek(part_lba * 512)
+        boot = f.read(512)
+    if boot[3:11] == b"EXFAT   ":
+        return (flow or load_flow()).exfat_files(image_path, part_lba)
+    return fat32_files(image_path, part_lba)
 
 
 def build_mbr_fat32(flow, tree, out_path, part_lba=PART_LBA, part_secs=262144):
@@ -130,7 +155,8 @@ def build_mbr_fat32(flow, tree, out_path, part_lba=PART_LBA, part_secs=262144):
             n = 1
             if not (len(name) <= 12 and name.upper() == name and
                     all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-." for c in name)):
-                n = (len(name.encode("utf-16le")) + 25) // 26 + 1
+                chars = len(name.encode("utf-16le"))
+                n = 1 + (chars + 25) // 26 + (1 if chars % 26 == 0 else 0)
             total += 32 * n
         return total
 
@@ -226,97 +252,154 @@ class Rsp:
         csum = sum(payload.encode()) & 0xff
         self.s.sendall(b"$" + payload.encode() + b"#" + ("%02x" % csum).encode())
 
-    def _recv_pkt(self):
-        while True:
-            # Skip acks ('+'/ '-'); only '$...#xx' is a reply.
-            while self.buf[:1] in (b"+", b"-"):
-                self.buf = self.buf[1:]
-            i = self.buf.find(b"$")
-            if i >= 0:
-                j = self.buf.find(b"#", i)
-                if j >= 0 and len(self.buf) >= j + 3:
-                    pkt = self.buf[i + 1:j]
-                    self.buf = self.buf[j + 3:]
-                    self.s.sendall(b"+")
-                    return pkt.decode()
-            chunk = self.s.recv(65536)
-            if not chunk:
-                raise ConnectionError("gdbstub closed")
-            self.buf += chunk
+    def _recv_pkt(self, timeout=None):
+        old = self.s.gettimeout()
+        if timeout is not None:
+            self.s.settimeout(timeout)
+        try:
+            while True:
+                # Skip acks ('+'/ '-'); only '$...#xx' is a reply.
+                while self.buf[:1] in (b"+", b"-"):
+                    self.buf = self.buf[1:]
+                i = self.buf.find(b"$")
+                if i >= 0:
+                    j = self.buf.find(b"#", i)
+                    if j >= 0 and len(self.buf) >= j + 3:
+                        pkt = self.buf[i + 1:j]
+                        self.buf = self.buf[j + 3:]
+                        self.s.sendall(b"+")
+                        return pkt.decode()
+                chunk = self.s.recv(65536)
+                if not chunk:
+                    raise ConnectionError("gdbstub closed")
+                self.buf += chunk
+        finally:
+            if timeout is not None:
+                try:
+                    self.s.settimeout(old)
+                except OSError:
+                    pass
 
     def cmd(self, payload):
         self._send(payload)
         return self._recv_pkt()
 
-    def wait_stop(self, timeout=None):
+    def continue_interrupt(self, dwell=0.03, stop_timeout=3.0):
+        """Resume all CPUs, let them run dwell seconds, then interrupt and wait
+        for the async stop reply. Returns None if no stop reply arrived."""
+        self._send("c")
+        time.sleep(dwell)
+        try:
+            self.s.sendall(b"\x03")
+        except OSError:
+            return None
+        deadline = time.time() + stop_timeout
+        while time.time() < deadline:
+            try:
+                p = self._recv_pkt(timeout=max(0.05, deadline - time.time()))
+            except socket.timeout:
+                return None
+            if p[:1] in "TSC":
+                return p
+        return None
+
+    def wait_stop(self, timeout=30.0):
         """Continue and wait for the async stop reply."""
         self._send("c")
-        try:
-            r = self._recv_pkt()
-        except socket.timeout:
-            return None
-        return r if r[:1] in "TSC" else None
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                p = self._recv_pkt(timeout=max(0.05, deadline - time.time()))
+            except socket.timeout:
+                return None
+            if p[:1] in "TSC":
+                return p
+        return None
 
-    def close(self, detach=False):
+    def close(self, detach=True):
         try:
-            if detach:
-                self._send("D")
-                self.s.settimeout(2)
+            if detach and self.s is not None:
+                self.s.settimeout(3)
+                ok = False
                 try:
-                    self._recv_pkt()
-                except (OSError, ConnectionError):
+                    ok = self.cmd("D;1").startswith("OK")
+                except (OSError, ConnectionError, socket.timeout):
                     pass
+                if not ok:
+                    # Without multiprocess a bare D is the only form. It may
+                    # return E22 under multiprocess+, hence D;1 first.
+                    try:
+                        self.cmd("D")
+                    except (OSError, ConnectionError, socket.timeout):
+                        pass
         finally:
             try:
                 self.s.close()
             except OSError:
                 pass
+            self.s = None
 
 
 class GuestCall:
-    """Calls one guest function from the stopped CPU of QEMU's gdbstub.
+    """Calls one guest function from CPU0's idle context via QEMU's gdbstub.
 
-    Saves the full register file, parks the return on a hardware execute breakpoint
-    at the ctrl page and restores everything afterwards, so the interrupted stock
-    code never notices. Registers go through the 'g'/'G' packets (x0..x30, sp, pc
-    as 8-byte LE words, then a 4-byte pstate): this stub's 'p' numbering differs.
-    The ctrl page is RX, so a message cannot be written there: it goes to the ctrl
-    page's writable alias (CONTROL+40), above the control block.
+    Saves the full register file, parks the return on a hardware execute
+    breakpoint at the ctrl page and restores everything afterwards. Registers
+    go through the 'g'/'G' packets (x0..x30, sp, pc as 8-byte LE words, then a
+    4-byte pstate). The ctrl page is RX, so the message goes to its writable
+    alias (CTRL+40), above the control block. The scratch stack is CPU0's own
+    idle task stack: subtracting from SP overlaps the adjacent CPU idle stack
+    and corrupts heavy APP_READY handlers.
     """
 
     RET = CTRL
 
-    def __init__(self, gdb_port, timeout=30):
+    def __init__(self, gdb_port, timeout=30, max_attempts=400, dwell=0.03):
         self.r = Rsp(gdb_port, timeout)
         r = self.r
         r.cmd("qSupported:multiprocess+")
         stop = r.cmd("?")
         if stop[:1] not in "TSC":
             raise RuntimeError("gdb '?' returned %r" % stop)
-        # QEMU gdb thread N is CPU N-1. Pick the first thread whose pc/sp are live
-        # and whose view maps the ctrl page (QC_THREAD_ORDER overrides the order).
-        self.thread = None
-        self.probe = {}
-        g = ""
-        for th in os.environ.get("QC_THREAD_ORDER", "1,2,3,4").split(","):
-            hg = r.cmd("Hg" + th)
-            if not hg.startswith("OK"):
-                self.probe[th] = hg
+        # QEMU gdb thread N is CPU N-1. CPU0 (thread "1") is sampled until it
+        # sits at its idle WFI loop, so the injected call runs from a quiescent
+        # task context instead of an arbitrary thread holding RTOS locks.
+        hg = r.cmd("Hg1")
+        if not hg.startswith("OK"):
+            raise RuntimeError("gdb Hg1 failed: %r" % hg)
+        self.thread = "1"
+        self.saved = None
+        self.idle_attempts = 0
+        self.idle_pc = self.idle_sp = None
+        last = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                stop = r.continue_interrupt(dwell)
+                if stop is None:
+                    continue
+                g = r.cmd("g")
+            except (OSError, ConnectionError, socket.timeout):
                 continue
-            g = r.cmd("g")
-            ctrl = r.cmd("m%x,4" % CTRL)
+            if len(g) < 33 * 16:
+                continue
             pc, sp = self._field(g, 32), self._field(g, 31)
-            self.probe[th] = {"pc": hex(pc), "sp": hex(sp), "ctrl": ctrl}
-            if 0 < pc < (1 << 64) and sp > 0 and ctrl[:2] in ("04", "02"):
-                self.thread = th
+            last = {"pc": hex(pc), "sp": hex(sp), "attempt": attempt}
+            if pc == IDLE_PC and sp:
+                self.saved = g
+                self.idle_attempts = attempt
+                self.idle_pc, self.idle_sp = pc, sp
                 break
-        if self.thread is None:
-            raise RuntimeError("no live gdb thread maps the ctrl page: %r" % self.probe)
-        self.saved = g
-        self.sp = (self._field(g, 31) - 0x4000) & ~0xf
+        if self.saved is None:
+            try:
+                r.close(detach=False)
+            except OSError:
+                pass
+            raise RuntimeError("CPU0 did not reach idle PC %#x (last=%r)" % (IDLE_PC, last))
+        self.sp = self.idle_sp & ~0xf
         alias = struct.unpack("<Q", self.read(CTRL + 40, 8))[0]
-        self.MSG = (alias or CTRL) + 0x900
-        r.cmd("Z1,%x,4" % self.RET)
+        self.MSG = ((alias if alias and alias != CTRL else CTRL) + MSG_OFFSET) & ~0x7
+        if not r.cmd("Z1,%x,4" % self.RET).startswith("OK"):
+            raise RuntimeError("can't insert return breakpoint")
 
     @staticmethod
     def _field(g, n):
@@ -351,16 +434,37 @@ class GuestCall:
             g = self._set(g, n, v)
         if not self.r.cmd("G" + g).startswith("OK"):
             raise RuntimeError("write registers failed")
-        self.r.s.settimeout(timeout)
-        stop = self.r.wait_stop()
-        after = self.r.cmd("g")
-        x0, pc = self._field(after, 0), self._field(after, 32)
+        stop = self.r.wait_stop(timeout=timeout)
+        if stop is None:
+            # Interrupt the guest so registers can still be inspected/restored.
+            try:
+                self.r.s.settimeout(2)
+                self.r.s.sendall(b"\x03")
+                self.r._recv_pkt(timeout=2)
+            except (OSError, ConnectionError, socket.timeout):
+                pass
+        try:
+            after = self.r.cmd("g")
+            x0, pc = self._field(after, 0), self._field(after, 32)
+        except (OSError, ConnectionError, socket.timeout) as e:
+            return {"stop": stop, "x0": None, "pc": None, "ok": False,
+                    "error": str(e)}
         return {"stop": stop, "x0": hex(x0), "pc": hex(pc),
                 "ok": bool(stop) and pc == self.RET}
 
     def restore(self):
-        self.r.cmd("G" + self.saved)
-        self.r.cmd("z1,%x,4" % self.RET)
+        errors = []
+        try:
+            if not self.r.cmd("G" + self.saved).startswith("OK"):
+                errors.append("G restore failed")
+        except (OSError, ConnectionError, socket.timeout) as e:
+            errors.append("G restore: %s" % e)
+        try:
+            self.r.cmd("z1,%x,4" % self.RET)
+        except (OSError, ConnectionError, socket.timeout) as e:
+            errors.append("z1: %s" % e)
+        if errors:
+            raise RuntimeError("; ".join(errors))
 
     def close(self):
         self.r.close(detach=True)
@@ -369,63 +473,127 @@ class GuestCall:
 def qmp_state(qmp):
     v = qmp.mem(CTRL, 40)
     st = {"ctrl": [hex(x) for x in v]}
-    if len(v) >= 40 and v[2]:
-        st["port_state_addr"] = (v[3] << 32) | v[2]
-        pv = qmp.mem(st["port_state_addr"], 44)
-        if len(pv) >= 44:
-            st["port_state"] = {
-                "startup_phase": pv[0], "journal_status": pv[30], "settings": pv[31],
-                "menu": hex((pv[33] << 32) | pv[32]), "catalog_lock": pv[34],
-                "worker_count": pv[35], "nvm_guard_latched": pv[37]}
+    if len(v) >= 40:
+        st.update(phase=v[0], gate=hex(v[1]), drive=hex(v[4]), stage=v[5],
+                  result=v[6])
+        if v[2]:
+            addr = (v[3] << 32) | v[2]
+            st["port_state_addr"] = hex(addr)
+            pv = qmp.mem(addr, 64)
+            if len(pv) >= 36:
+                st["port_state"] = {
+                    "startup_phase": pv[0], "startup_desired": pv[1],
+                    "startup_abnormal": pv[6], "startup_error": pv[8],
+                    "journal_status": pv[30], "settings": pv[31],
+                    "menu": hex((pv[33] << 32) | pv[32]),
+                    "catalog_lock": pv[34], "worker_count": pv[35],
+                    "cleanup_claimed": pv[36], "nvm_guard_latched": pv[37],
+                    "app_ready": pv[38] if len(pv) > 38 else None,
+                    "app_ready_claimed": pv[39] if len(pv) > 39 else None,
+                    "workers": hex((pv[41] << 32) | pv[40]) if len(pv) > 41 else None,
+                }
     return st
 
 
-def do_inject(qmp, gdb_port, master, settle=3.0):
-    """Interrupt the guest, inject APP_READY through the stock dispatcher, optionally
-    flip the master switch (the exact call the Fenestra menu row makes), then let the
-    guest run `settle` seconds so card writes land, before QMP reads state.
+def _state_nonzero(st):
+    ps = st.get("port_state") or {}
+    menu = ps.get("menu")
+    try:
+        menu = int(menu, 16) if isinstance(menu, str) else int(menu or 0)
+    except (TypeError, ValueError):
+        menu = 0
+    return bool(menu or ps.get("worker_count") or ps.get("app_ready")
+                or ps.get("app_ready_claimed") or ps.get("maintenance_ticks"))
 
-    PIE offsets are from build\\card-pkg\\port\\port.elf of the package under test
-    (w1-robust, v4)."""
-    off_set_master, off_save_diag = 0x342b8, 0xb7ea0
-    off_master_on = 0x1a4a8      # FxZ63PortState.fenestra_master_on
-    out = {"step": "connect"}
+
+def qmp_state_settled(qmp, settle=0.0, attempts=10, interval=0.5):
+    if settle:
+        time.sleep(settle)
+    st = qmp_state(qmp)
+    for _ in range(attempts - 1):
+        if st.get("phase") == 4 and _state_nonzero(st):
+            break
+        time.sleep(interval)
+        st = qmp_state(qmp)
+    return st
+
+
+def do_inject(qmp, gdb_port, master=None, settle=3.0, wait_ready=20.0):
+    """Wait for phase 4, inject APP_READY from CPU0's idle context, optionally
+    flip the master switch, detach cleanly and let the guest run `settle`
+    seconds so card writes land, then read state via QMP."""
+    out = {"step": "wait_ready"}
+    st = None
+    deadline = time.time() + wait_ready
+    while time.time() < deadline:
+        try:
+            st = qmp_state(qmp)
+        except Exception as e:
+            out["state_error"] = "%s: %s" % (type(e).__name__, e)
+            time.sleep(0.5)
+            continue
+        if st.get("phase") == 4:
+            break
+        if st.get("phase") == 2 and st.get("result"):
+            break
+        time.sleep(0.5)
+    if st is None or st.get("phase") != 4:
+        out["error"] = ("guest did not reach phase=4 before APP_READY dispatch: "
+                        "phase=%r stage=%r result=%r" % (
+                            None if st is None else st.get("phase"),
+                            None if st is None else st.get("stage"),
+                            None if st is None else st.get("result")))
+        out["after"] = st
+        return out
+    out["phase_before"] = st.get("phase")
     gc = None
     try:
+        out["step"] = "connect"
         gc = GuestCall(gdb_port)
+        out["idle_attempts"] = gc.idle_attempts
+        out["stopped_at"] = {
+            "thread": gc.thread, "pc": hex(gc.idle_pc), "sp": hex(gc.idle_sp),
+            "scratch_sp": hex(gc.sp)}
+        msg = bytearray(0x50)
+        struct.pack_into("<i", msg, 0x20, APP_READY_EVENT)
+        out["msg_addr"] = hex(gc.MSG)
+        gc.write(gc.MSG, bytes(msg))
         out["step"] = "app_ready"
-        out["stopped_at"] = {"thread": gc.thread, "pc": hex(gc._field(gc.saved, 32)),
-                             "sp": hex(gc._field(gc.saved, 31))}
-        port_base = struct.unpack("<Q", gc.read(0x401a0010, 8))[0] - 0x1000
-        out["port_base"] = hex(port_base)
-        msg_addr = gc.MSG
-        gc.write(msg_addr, b"\0" * 0x20 + struct.pack("<i", 0x14) + b"\0" * 0x1c)
-        st_addr = struct.unpack("<Q", gc.read(CTRL + 8, 8))[0]
-        out["port_state_addr"] = hex(st_addr)
-        out["master_on_before"] = gc.u32(st_addr + off_master_on)
-        # Resume every CPU (plain 'c'): the stock APP_READY handlers talk to the other
-        # cores, so resuming one CPU deadlocks in an RTOS syscall.
-        out["app_ready"] = gc.call(STOCK_DISPATCH, msg_addr, 1)
-        out["master_on_after"] = gc.u32(st_addr + off_master_on)
-        out["menu_after"] = hex(struct.unpack("<Q", gc.read(st_addr + 0x80, 8))[0])
+        out["app_ready"] = gc.call(STOCK_DISPATCH, gc.MSG, 1, timeout=8.0)
         if master is not None and out["app_ready"]["ok"]:
             out["step"] = "set_master"
-            # Reset the save diag so a stale value cannot be mistaken for this call.
-            gc.write(port_base + off_save_diag, b"\xff" * 12)
-            out["set_master"] = gc.call(port_base + off_set_master, st_addr, master)
-            diag = struct.unpack("<III", gc.read(port_base + off_save_diag, 12))
-            out["save_diag"] = {"step": diag[0], "rc": hex(diag[1]), "bytes": diag[2]}
-            out["master_on_final"] = gc.u32(st_addr + off_master_on)
+            try:
+                # PIE offsets from the package's port.elf (diagnostic path).
+                off_set_master, off_save_diag = 0x342b8, 0xb7ea0
+                off_master_on = 0x1a4a8
+                port_base = struct.unpack("<Q", gc.read(0x401a0010, 8))[0] - 0x1000
+                st_addr = struct.unpack("<Q", gc.read(CTRL + 8, 8))[0]
+                out["port_base"] = hex(port_base)
+                out["port_state_addr"] = hex(st_addr)
+                out["master_on_before"] = gc.u32(st_addr + off_master_on)
+                gc.write(port_base + off_save_diag, b"\xff" * 12)
+                out["set_master"] = gc.call(port_base + off_set_master,
+                                            st_addr, master)
+                diag = struct.unpack("<III", gc.read(port_base + off_save_diag, 12))
+                out["save_diag"] = {
+                    "step": diag[0], "rc": hex(diag[1]), "bytes": diag[2]}
+                out["master_on_after"] = gc.u32(st_addr + off_master_on)
+            except Exception as e:
+                out["master_error"] = "%s: %s" % (type(e).__name__, e)
         if not out["app_ready"]["ok"]:
-            # The guest did not come back (blocked in an RTOS syscall of the stock
-            # APP_READY handlers): restore its registers and let it run.
             out["error"] = "APP_READY dispatch did not return (stop=%r pc=%s)" % (
-                out["app_ready"]["stop"], out["app_ready"]["pc"])
+                out["app_ready"].get("stop"), out["app_ready"].get("pc"))
+        out["step"] = "restore"
         gc.restore()
         gc.close()
         gc = None
+        out["detached"] = True
+        out["step"] = "settle"
         time.sleep(settle)
-    except Exception as e:  # report everything: a swallowed error here is a silent no-op
+        out["step"] = "read_state"
+        out["after"] = qmp_state_settled(qmp)
+        out["step"] = "done"
+    except Exception as e:  # report every failure; a swallowed one is a silent no-op
         out["error"] = "%s: %s" % (type(e).__name__, e)
     finally:
         if gc is not None:
@@ -433,16 +601,20 @@ def do_inject(qmp, gdb_port, master, settle=3.0):
                 gc.restore()
             except Exception as e:
                 out["restore_error"] = str(e)
-            gc.close()
-    try:
-        out["after"] = qmp_state(qmp)
-    except Exception as e:  # QMP may already be gone if the guest crashed QEMU
-        out["after_error"] = str(e)
+            try:
+                gc.close()
+            except Exception as e:
+                out["close_error"] = str(e)
+    if "after" not in out:
+        try:
+            out["after"] = qmp_state(qmp)
+        except Exception as e:
+            out["after_error"] = "%s: %s" % (type(e).__name__, e)
     return out
 
 
 def install_app_ready_hook(flow, work, master=None, settle=3.0):
-    """Make cmd_run (a) start QEMU with a gdbstub and (b) inject APP_READY just
+    """Make cmd_run start QEMU with a gdbstub and inject APP_READY just
     before it quits, then re-read ctrl/port_state so the effect is captured."""
     gdb_port = free_port()
     state = {"gdb_port": gdb_port, "inject": None}
@@ -461,11 +633,42 @@ def install_app_ready_hook(flow, work, master=None, settle=3.0):
             try:
                 state["inject"] = do_inject(self, gdb_port, master, settle)
             except Exception as e:
-                state["inject"] = {"step": "hook", "error": "%s: %s" % (type(e).__name__, e)}
+                state["inject"] = {"step": "hook", "error": "%s: %s" % (
+                    type(e).__name__, e)}
         return orig_cmd(self, execute, **args)
 
     flow.Qmp.cmd = cmd
     return state
+
+
+def parse_serial_faults(text):
+    """Extract guest exception reports from the RTOS serial log."""
+    clean = re.sub(r"\x1b\[[0-9;]*m", "", text or "")
+    marks = [m.start() for m in re.finditer(r"!!\s*exception\s*!!", clean)]
+    items = []
+    for i, pos in enumerate(marks):
+        blk = clean[pos:marks[i + 1] if i + 1 < len(marks) else len(clean)]
+        def grab(pat):
+            m = re.search(pat, blk)
+            return m.group(1) if m else None
+        ex = {
+            "ec": grab(r"EC\s*=\s*([0-9A-Fa-f]+)"),
+            "esr": grab(r"ESR\s*=\s*([0-9A-Fa-f]+)"),
+            "far": grab(r"FAR\s*=\s*([0-9A-Fa-f]+)"),
+            "pc": grab(r"PC\s*:\s*(0x[0-9A-Fa-f]+)"),
+            "task": grab(r"task\s*:\s*\[([^\]]*)\]"),
+            "cpu": grab(r"cpu no\s*:\s*(\d+)"),
+            "x24": None,
+        }
+        m = re.search(r"X\[24\][^=]*=\s*([0-9A-Fa-f]+)", blk)
+        if m:
+            ex["x24"] = m.group(1)
+        far_ok = bool(ex["far"] and int(ex["far"], 16) == 0x70001008)
+        x24_ok = bool(ex["x24"] and int(ex["x24"], 16) == 0x401701c8)
+        ex["fault29_signature"] = far_ok or x24_ok
+        items.append(ex)
+    return {"count": len(items), "items": items,
+            "fault29": any(x["fault29_signature"] for x in items)}
 
 
 def scenario_extra(name):
@@ -482,12 +685,18 @@ def scenario_extra(name):
 
 
 def run(flow, package, work, settle=2.0, timeout=90, extra=None, keys="",
-        style="default", machine_extra="", inject=False, master=None):
+        style="default", machine_extra="", inject=False, master=None, fs="exfat"):
     if QEMU is None:
         raise SystemExit("FENESTRA_QEMU is required")
     eg, store = ensure_installed(work)
     card = work / "card.raw"
-    build_mbr_fat32(flow, package_tree(package, extra), card)
+    tree = package_tree(package, extra)
+    if fs == "exfat":
+        if not hasattr(flow, "build_mbr_exfat"):
+            raise SystemExit("FENESTRA_FLOW lacks build_mbr_exfat; use the repository flow")
+        flow.build_mbr_exfat(tree, card)
+    else:
+        build_mbr_fat32(flow, tree, card)
     run_dir = work / "run"
     if run_dir.exists():
         shutil.rmtree(run_dir)
@@ -517,20 +726,42 @@ def run(flow, package, work, settle=2.0, timeout=90, extra=None, keys="",
         sys.stdout = saved_stdout
     flow.Qmp.mem = orig_mem
     result = json.loads((run_dir / "result.json").read_text())
-    files = fat32_files(card)
-    ps = result.get("port_state") or {}
+    try:
+        files = card_files(card, flow=flow)
+    except Exception as e:
+        files = {}
+        card_error = "%s: %s" % (type(e).__name__, e)
+    inject_out = hook["inject"] if hook else None
+    after = (inject_out or {}).get("after") or {}
+    ps = (after.get("port_state") or result.get("port_state") or {})
+    def pick(key):
+        if after.get(key) is not None:
+            return after.get(key)
+        return result.get(key)
+    serial_path = run_dir / "serial.log"
+    serial_text = serial_path.read_text(errors="replace") if serial_path.exists() else ""
+    faults = parse_serial_faults(serial_text)
     text = lambda n: files[n].decode("ascii", "replace") if n in files else None
-    return {
+    out = {
         "package": str(package),
-        "inject": hook["inject"] if hook else None,
-        "phase": result.get("phase"), "stage": result.get("stage"),
-        "result": result.get("result"), "ready": result.get("ready_seconds"),
-        "gate": result.get("gate"), "drive": result.get("drive"),
-        "worker_count": ps.get("worker_count"), "journal_status": ps.get("journal_status"),
-        "startup_phase": ps.get("startup_phase"), "startup_abnormal": ps.get("startup_abnormal"),
+        "fs": fs,
+        "inject": inject_out,
+        "phase": pick("phase"), "stage": pick("stage"),
+        "result": pick("result"), "ready": result.get("ready_seconds"),
+        "gate": pick("gate"), "drive": pick("drive"),
+        "worker_count": ps.get("worker_count"),
+        "journal_status": ps.get("journal_status"),
+        "startup_phase": ps.get("startup_phase"),
+        "startup_desired": ps.get("startup_desired"),
+        "startup_abnormal": ps.get("startup_abnormal"),
+        "app_ready": ps.get("app_ready"),
+        "app_ready_claimed": ps.get("app_ready_claimed"),
         "menu": ps.get("menu"), "settings": ps.get("settings"),
-        "diag": result.get("diag"),
+        "diag": pick("diag"),
         "after_keys": result.get("after_keys"),
+        "serial_faults": faults,
+        "exceptions": faults["count"],
+        "fault29": faults["fault29"],
         "bootdiag": text("FENESTRA/BOOTDIAG.TXT"),
         "loadtime": text("FENESTRA/LOADTIME.TXT"),
         "gate_cfg": files["FENESTRA/GATE.CFG"].hex() if "FENESTRA/GATE.CFG" in files else None,
@@ -538,6 +769,9 @@ def run(flow, package, work, settle=2.0, timeout=90, extra=None, keys="",
         "written": sorted(files),
         "mem_reads": reads,
     }
+    if "card_error" in locals():
+        out["card_error"] = card_error
+    return out
 
 
 def main():
@@ -551,6 +785,9 @@ def main():
     ap.add_argument("--machine-extra", default="")
     ap.add_argument("--scenario", default="",
                     help="all-off-cold | all-on-cold | module-fault-recovery")
+    ap.add_argument("--fs", choices=["exfat", "fat32"], default="exfat",
+                    help="virtual card filesystem (default exfat: stock firmware "
+                         "returns long names only from exFAT directories)")
     ap.add_argument("--inject-app-ready", action="store_true",
                     help="after READY, call stock Sysc dispatch with event 0x14 via gdbstub")
     ap.add_argument("--master", type=int, choices=(0, 1), default=None,
@@ -569,11 +806,13 @@ def main():
     summary = run(load_flow(), package, work, a.settle, a.timeout, keys=a.keys,
                   style=a.style, machine_extra=a.machine_extra,
                   extra=scenario_extra(a.scenario) if a.scenario else None,
-                  inject=a.inject_app_ready, master=a.master)
+                  inject=a.inject_app_ready, master=a.master, fs=a.fs)
     summary["scenario"] = a.scenario or "cold"
     (work / "coldboot.json").write_text(json.dumps(summary, indent=1))
     print(json.dumps(summary, indent=1))
-    sys.exit(0 if summary["phase"] == 4 and summary["result"] == 0 else 1)
+    ok = (summary["phase"] == 4 and summary["result"] == 0
+          and summary["exceptions"] == 0 and not summary["fault29"])
+    sys.exit(0 if ok else 1)
 
 
 if __name__ == "__main__":

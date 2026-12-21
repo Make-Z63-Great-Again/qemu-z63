@@ -2,12 +2,12 @@
 .SYNOPSIS
 One QEMU cold boot of a Fenestra Z6III card package; exit 0 = pass.
 .DESCRIPTION
-Builds a private virtual card from <Pkg>\FENESTRA, boots it once in the Z6III
-QEMU model (serialized by FENESTRA_QEMU_LOCK) and prints
+Builds a private virtual exFAT card from <Pkg>\FENESTRA, boots it once in the
+Z6III QEMU model (serialized by FENESTRA_QEMU_LOCK) and prints
 phase/stage/result/ready plus whatever the guest wrote back to the card
-(BOOTDIAG.TXT, LOADTIME.TXT, GATE.CFG). Never touches a physical card or physical drive,
-Flash, NOR, NAND or NVM: the card is a file under <Work>.
-Pass = phase 4 and result 0.
+(BOOTDIAG.TXT, LOADTIME.TXT, GATE.CFG). Never touches a physical card or
+physical drive, Flash, NOR, NAND or NVM: the card is a file under <Work>.
+Pass = phase 4, result 0 and no guest serial exception.
 #>
 [CmdletBinding()]
 param(
@@ -19,6 +19,8 @@ param(
     [switch]$InjectAppReady,
     [ValidateSet('', '0', '1')]
     [string]$Master = '',
+    [ValidateSet('exfat', 'fat32')]
+    [string]$Fs = 'exfat',
     [switch]$Keep
 )
 $ErrorActionPreference = 'Stop'
@@ -56,7 +58,7 @@ while ($true) {
 $code = 1
 try {
     $pyArgs = @('-B', (Join-Path $PSScriptRoot 'qemu-coldboot.py'), '--pkg', $PkgFull,
-        '--work', $WorkFull, '--timeout', [string]$TimeoutSec)
+        '--work', $WorkFull, '--timeout', [string]$TimeoutSec, '--fs', $Fs)
     if ($Scenario) { $pyArgs += @('--scenario', $Scenario) }
     if ($InjectAppReady) { $pyArgs += '--inject-app-ready' }
     if ($Master -ne '') {
@@ -67,7 +69,8 @@ try {
     $code = $LASTEXITCODE
     $s = ($json -join "`n") | ConvertFrom-Json
     if ($InjectAppReady) {
-        Write-Host ("inject: step={0} app_ready_ok={1} error={2}" -f $s.inject.step, $s.inject.app_ready.ok, $s.inject.error)
+        Write-Host ("inject: step={0} app_ready_ok={1} idle_attempts={2} detached={3} error={4}" -f `
+            $s.inject.step, $s.inject.app_ready.ok, $s.inject.idle_attempts, $s.inject.detached, $s.inject.error)
         if ($null -ne $s.inject.master_on_before) {
             Write-Host ("APP_READY: master_on {0} -> {1}, menu={2}" -f `
                 $s.inject.master_on_before, $s.inject.master_on_after, $s.inject.menu_after)
@@ -81,11 +84,19 @@ try {
         if ($s.gate_cfg) {
             Write-Host ("GATE.CFG on card: " + $s.gate_cfg)
         }
+        Write-Host ("APP_READY state: app_ready={0} claimed={1} startup_phase={2} menu={3}" -f `
+            $s.app_ready, $s.app_ready_claimed, $s.startup_phase, $s.menu)
     }
     # Only the fault-recovery scenario is expected to boot without module workers.
     if ($code -eq 0 -and $Scenario -ne 'module-fault-recovery' -and -not ($s.worker_count -gt 0)) { $code = 1 }
     $bootdiag = if ($s.bootdiag) { ($s.bootdiag -replace "`n", ' | ').Trim(' |') } else { 'NOT WRITTEN' }
-    Write-Host ("pkg={0} scenario={1}" -f $PkgFull, $s.scenario)
+    Write-Host ("pkg={0} scenario={1} fs={2}" -f $PkgFull, $s.scenario, $s.fs)
+    if ($s.exceptions -gt 0) {
+        foreach ($ex in $s.serial_faults.items) {
+            Write-Host ("guest exception: EC={0} ESR={1} FAR={2} X24={3} PC={4} task={5} fault29={6}" -f `
+                $ex.ec, $ex.esr, $ex.far, $ex.x24, $ex.pc, $ex.task, $ex.fault29_signature)
+        }
+    }
     Write-Host ("phase={0} stage={1} result={2} ready={3}s worker_count={4} journal={5}" -f `
         $s.phase, $s.stage, $s.result, $s.ready, $s.worker_count, $s.journal_status)
     Write-Host ("BOOTDIAG: " + $bootdiag)
