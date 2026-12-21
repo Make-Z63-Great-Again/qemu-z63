@@ -685,7 +685,8 @@ def scenario_extra(name):
 
 
 def run(flow, package, work, settle=2.0, timeout=90, extra=None, keys="",
-        style="default", machine_extra="", inject=False, master=None, fs="exfat"):
+        style="default", machine_extra="", inject=False, master=None, fs="exfat",
+        icount=None, expect_workers=None, card_throttle=None):
     if QEMU is None:
         raise SystemExit("FENESTRA_QEMU is required")
     eg, store = ensure_installed(work)
@@ -720,7 +721,7 @@ def run(flow, package, work, settle=2.0, timeout=90, extra=None, keys="",
             qemu=str(QEMU), bios=str(eg), store=str(store), card=str(card),
             sd_image=None, sd_card=False, fixtures=str(FIXTURES), nand=None,
             run_dir=str(run_dir), port=free_port(), timeout=timeout, settle=settle,
-            icount=None, minimal=False, no_store_prop=False,
+            icount=icount, card_throttle=card_throttle, minimal=False, no_store_prop=False,
             style=style, keys=keys, key_delay=4.0, machine_extra=machine_extra))
     finally:
         sys.stdout = saved_stdout
@@ -745,6 +746,8 @@ def run(flow, package, work, settle=2.0, timeout=90, extra=None, keys="",
     out = {
         "package": str(package),
         "fs": fs,
+        "icount": icount,
+        "card_throttle": card_throttle,
         "inject": inject_out,
         "phase": pick("phase"), "stage": pick("stage"),
         "result": pick("result"), "ready": result.get("ready_seconds"),
@@ -769,6 +772,8 @@ def run(flow, package, work, settle=2.0, timeout=90, extra=None, keys="",
         "written": sorted(files),
         "mem_reads": reads,
     }
+    out["workers_match"] = ((out["worker_count"] == expect_workers)
+                            if expect_workers is not None else None)
     if "card_error" in locals():
         out["card_error"] = card_error
     return out
@@ -793,6 +798,13 @@ def main():
     ap.add_argument("--master", type=int, choices=(0, 1), default=None,
                     help="with --inject-app-ready: call fx_z63_fenestra_gate_set_master(state, N) "
                          "(the Fenestra menu master row; N=0 must write GATE.CFG)")
+    ap.add_argument("--icount", type=int, default=None,
+                    help="pass to QEMU as -icount shift=N,sleep=off (0 = deterministic virtual clock)")
+    ap.add_argument("--expect-workers", type=int, default=None,
+                    help="fail unless worker_count equals this number exactly")
+    ap.add_argument("--card-throttle", default=None,
+                    help="iops-read,iops-write,bps-read,bps-write served to the virtual card "
+                         "(real-card speed from LOADTIME.TXT); omit for an instant card")
     a = ap.parse_args()
     if FIXTURES is None:
         sys.exit("FENESTRA_FIXTURES is required")
@@ -806,12 +818,16 @@ def main():
     summary = run(load_flow(), package, work, a.settle, a.timeout, keys=a.keys,
                   style=a.style, machine_extra=a.machine_extra,
                   extra=scenario_extra(a.scenario) if a.scenario else None,
-                  inject=a.inject_app_ready, master=a.master, fs=a.fs)
+                  inject=a.inject_app_ready, master=a.master, fs=a.fs,
+                  icount=a.icount, expect_workers=a.expect_workers,
+                  card_throttle=tuple(int(x) for x in a.card_throttle.split(",")) if a.card_throttle else None)
     summary["scenario"] = a.scenario or "cold"
     (work / "coldboot.json").write_text(json.dumps(summary, indent=1))
     print(json.dumps(summary, indent=1))
     ok = (summary["phase"] == 4 and summary["result"] == 0
           and summary["exceptions"] == 0 and not summary["fault29"])
+    if ok and a.expect_workers is not None:
+        ok = summary["worker_count"] == a.expect_workers
     sys.exit(0 if ok else 1)
 
 

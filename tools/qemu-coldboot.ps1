@@ -21,6 +21,10 @@ param(
     [string]$Master = '',
     [ValidateSet('exfat', 'fat32')]
     [string]$Fs = 'exfat',
+    [string]$MachineExtra = '',
+    [int]$ExpectWorkers = -1,
+    [double]$SettleSec = 0,
+    [int]$Icount = -1,
     [switch]$Keep
 )
 $ErrorActionPreference = 'Stop'
@@ -61,6 +65,12 @@ try {
         '--work', $WorkFull, '--timeout', [string]$TimeoutSec, '--fs', $Fs)
     if ($Scenario) { $pyArgs += @('--scenario', $Scenario) }
     if ($InjectAppReady) { $pyArgs += '--inject-app-ready' }
+    if ($MachineExtra) { $pyArgs += @('--machine-extra', $MachineExtra) }
+    if ($ExpectWorkers -ge 0) { $pyArgs += @('--expect-workers', [string]$ExpectWorkers) }
+    if ($SettleSec -gt 0) { $pyArgs += @('--settle', [string]$SettleSec) }
+    # shift=0 is the deterministic virtual clock: without it a busy host
+    # stretches the 10 s card-mount window and reports a false phase=2.
+    if ($Icount -ge 0) { $pyArgs += @('--icount', [string]$Icount) }
     if ($Master -ne '') {
         if (-not $InjectAppReady) { throw '-Master requires -InjectAppReady' }
         $pyArgs += @('--master', $Master)
@@ -89,8 +99,9 @@ try {
     }
     # Only the fault-recovery scenario is expected to boot without module workers.
     if ($code -eq 0 -and $Scenario -ne 'module-fault-recovery' -and -not ($s.worker_count -gt 0)) { $code = 1 }
+    if ($code -eq 0 -and $ExpectWorkers -ge 0 -and $s.worker_count -ne $ExpectWorkers) { $code = 1 }
     $bootdiag = if ($s.bootdiag) { ($s.bootdiag -replace "`n", ' | ').Trim(' |') } else { 'NOT WRITTEN' }
-    Write-Host ("pkg={0} scenario={1} fs={2}" -f $PkgFull, $s.scenario, $s.fs)
+    Write-Host ("pkg={0} scenario={1} fs={2} icount={3}" -f $PkgFull, $s.scenario, $s.fs, $s.icount)
     if ($s.exceptions -gt 0) {
         foreach ($ex in $s.serial_faults.items) {
             Write-Host ("guest exception: EC={0} ESR={1} FAR={2} X24={3} PC={4} task={5} fault29={6}" -f `

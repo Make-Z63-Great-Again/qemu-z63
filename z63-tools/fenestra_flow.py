@@ -1224,10 +1224,23 @@ def cmd_run(a):
            "-qmp", "tcp:127.0.0.1:%d,server=on,wait=off" % a.port,
            "-action", "shutdown=pause"]
     if a.card:
-        cmd += ["-drive", "if=none,id=cf,file=%s,format=raw" %
-                absf(a.card),
-                "-device", "nvme,drive=cf,serial=Z63CF0001,"
-                "bus=dw-pcie,addr=0"]
+        throttle = getattr(a, "card_throttle", None)
+        if throttle:
+            # Real-card speed: the CFexpress slot is served through a throttle
+            # group (iops-read,iops-write,bps-read,bps-write) so guest I/O waits
+            # like it does on the camera. Values come from LOADTIME.TXT.
+            iops_r, iops_w, bps_r, bps_w = throttle
+            cmd += ["-object",
+                    "throttle-group,id=cardtg,x-iops-read=%d,x-iops-write=%d,"
+                    "x-bps-read=%d,x-bps-write=%d" % (iops_r, iops_w, bps_r, bps_w),
+                    "-blockdev", "driver=file,filename=%s,node-name=cardfile" % absf(a.card),
+                    "-blockdev", "driver=throttle,node-name=cardth,throttle-group=cardtg,file=cardfile",
+                    "-device", "nvme,drive=cardth,serial=Z63CF0001,bus=dw-pcie,addr=0"]
+        else:
+            cmd += ["-drive", "if=none,id=cf,file=%s,format=raw" %
+                    absf(a.card),
+                    "-device", "nvme,drive=cf,serial=Z63CF0001,"
+                    "bus=dw-pcie,addr=0"]
     if a.sd_image:
         cmd += ["-drive", "if=sd,file=%s,format=raw" %
                 absf(a.sd_image)]
@@ -1242,7 +1255,9 @@ def cmd_run(a):
     result = {"cmd": cmd}
     try:
         q = None
-        deadline = time.time() + 20
+        # A busy host can take >20 s to launch QEMU; the wait is free when
+        # QMP answers at once.
+        deadline = time.time() + 60
         while time.time() < deadline:
             try:
                 q = Qmp(a.port)
