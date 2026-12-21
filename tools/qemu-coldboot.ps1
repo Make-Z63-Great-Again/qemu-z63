@@ -17,8 +17,16 @@ param(
     [ValidateSet('', 'all-off-cold', 'all-on-cold', 'module-fault-recovery')]
     [string]$Scenario = '',
     [switch]$InjectAppReady,
+    [switch]$Hotplug,
+    [switch]$ProbeDiag,
     [ValidateSet('', '0', '1')]
     [string]$Master = '',
+    [ValidateSet('', 'default', 'accepted')]
+    [string]$Style = '',
+    [string]$MachineExtra = '',
+    [int]$ExpectWorkers = -1,
+    [double]$SettleSec = 0,
+    [int]$Icount = -1,
     [switch]$Keep
 )
 $ErrorActionPreference = 'Stop'
@@ -59,6 +67,16 @@ try {
         '--work', $WorkFull, '--timeout', [string]$TimeoutSec)
     if ($Scenario) { $pyArgs += @('--scenario', $Scenario) }
     if ($InjectAppReady) { $pyArgs += '--inject-app-ready' }
+    if ($ProbeDiag) { $pyArgs += '--probe-diag' }
+    if ($Style) { $pyArgs += @('--style', $Style) }
+    if ($MachineExtra) { $pyArgs += @('--machine-extra', $MachineExtra) }
+    if ($ExpectWorkers -ge 0) { $pyArgs += @('--expect-workers', [string]$ExpectWorkers) }
+    if ($SettleSec -gt 0) { $pyArgs += @('--settle', [string]$SettleSec) }
+    if ($Icount -ge 0) { $pyArgs += @('--icount', [string]$Icount) }
+    if ($Hotplug) {
+        if (-not $InjectAppReady) { throw '-Hotplug requires -InjectAppReady' }
+        $pyArgs += '--hotplug'
+    }
     if ($Master -ne '') {
         if (-not $InjectAppReady) { throw '-Master requires -InjectAppReady' }
         $pyArgs += @('--master', $Master)
@@ -82,8 +100,12 @@ try {
             Write-Host ("GATE.CFG on card: " + $s.gate_cfg)
         }
     }
-    # Only the fault-recovery scenario is expected to boot without module workers.
-    if ($code -eq 0 -and $Scenario -ne 'module-fault-recovery' -and -not ($s.worker_count -gt 0)) { $code = 1 }
+    if ($s.serial.exception) {
+        Write-Host ("SERIAL EXCEPTION: cpu={0} pc={1} far={2} esr={3}" -f `
+            $s.serial.exception.cpu, $s.serial.exception.pc, $s.serial.exception.far, $s.serial.exception.esr)
+    }
+    if ($s.deferred_startup_stalled) { Write-Host "STALLED: activation_pending set but maintenance/workers did not advance" }
+    if ($s.qemu_err.power_off) { Write-Host ("POWER-OFF: " + $s.qemu_err.power_off) }
     $bootdiag = if ($s.bootdiag) { ($s.bootdiag -replace "`n", ' | ').Trim(' |') } else { 'NOT WRITTEN' }
     Write-Host ("pkg={0} scenario={1}" -f $PkgFull, $s.scenario)
     Write-Host ("phase={0} stage={1} result={2} ready={3}s worker_count={4} journal={5}" -f `
