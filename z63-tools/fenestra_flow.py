@@ -350,6 +350,26 @@ def make_short_name(name, used):
     raise RuntimeError("no free short name")
 
 
+def needs_lfn(name):
+    """Whether a directory entry needs VFAT LFNs alongside its 8.3 short name."""
+    if not (len(name) <= 12 and name.upper() == name and
+            all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-." for c in name)):
+        return True
+    base, dot, ext = name.partition(".")
+    return not (dot and len(base) <= 8 and 1 <= len(ext) <= 3 and
+                "." not in ext and base != "." and name not in (".", ".."))
+
+
+def dir_entry_bytes(name):
+    """On-disk size in bytes of one directory entry (LFN chain + 8.3 entry)."""
+    n = 1
+    if needs_lfn(name):
+        # A trailing 0xffff terminator slot is emitted when the UTF-16 length
+        # is an exact multiple of 13 characters (26 bytes).
+        n += (len(name.encode("utf-16le")) + 25) // 26 + 1
+    return 32 * n
+
+
 def dirent_83(short11, attr, cluster, size):
     e = bytearray(32)
     e[0:11] = short11
@@ -630,12 +650,7 @@ def build_mbr_fat32(files, out_path, part_lba=63, part_secs=262144,
         img[off:off + len(data)] = data
 
     def entry_with_optional_lfn(name, short, attr, cluster, size):
-        need_lfn = not (
-            len(name) <= 12 and
-            all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-." for c in name) and
-            name.upper() == name
-        )
-        out = lfn_entries(name, short) if need_lfn else b""
+        out = lfn_entries(name, short) if needs_lfn(name) else b""
         e = bytearray(32)
         e[0:11] = short
         e[11] = attr
@@ -644,15 +659,22 @@ def build_mbr_fat32(files, out_path, part_lba=63, part_secs=262144,
         struct.pack_into("<I", e, 28, size)
         return out + bytes(e)
 
-    used = set()
     dir_clusters = {}
 
     def assign_dirs(tree, key):
+        if not key:
+            next_c[0] = 3
+            fat[2] = 0x0FFFFFFF
+            dir_clusters[()] = (2, 1)
+            for name, val in tree.items():
+                if isinstance(val, dict):
+                    assign_dirs(val, (name,))
+            return 0
         total = 0
         for name, val in tree.items():
-            total += 64
+            total += dir_entry_bytes(name)
             if isinstance(val, dict):
-                total += assign_dirs(val, key + (name,))
+                assign_dirs(val, key + (name,))
         need = max(1, (total + SEC - 1) // SEC)
         first = next_c[0]
         for k in range(need):
@@ -663,9 +685,9 @@ def build_mbr_fat32(files, out_path, part_lba=63, part_secs=262144,
         return total
 
     assign_dirs(files, ())
-    dir_clusters[()] = (2, 1)
 
     def emit_dir(tree, key, parent_cluster):
+        used = set()
         entries = []
         if key:
             self_first = dir_clusters[key][0]
@@ -684,15 +706,10 @@ def build_mbr_fat32(files, out_path, part_lba=63, part_secs=262144,
             entries.append(entry_with_optional_lfn(
                 name, short, 0x20, first, len(val)))
         blob = b"".join(entries)
-        if key:
-            first, need = dir_clusters[key]
-            if len(blob) > need * SEC:
-                raise ValueError("directory %r needs more clusters" % (key,))
-            write_clusters(first, blob)
-        else:
-            if len(blob) > SEC:
-                raise ValueError("root directory exceeds one FAT32 cluster")
-            write_clusters(2, blob)
+        first, need = dir_clusters[key]
+        if len(blob) > need * SEC:
+            raise ValueError("directory %r needs more clusters" % (key,))
+        write_clusters(first, blob)
         for name, val in tree.items():
             if isinstance(val, dict):
                 emit_dir(val, key + (name,), dir_clusters[key][0] if key else 0)
