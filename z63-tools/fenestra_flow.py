@@ -712,6 +712,374 @@ def build_mbr_fat32(files, out_path, part_lba=63, part_secs=262144,
             "filesystem": "mbr-fat32", "partition_lba": PART_LBA}
 
 
+# --------------------------------------------------------------------------
+# exFAT card with long file names (real CFexpress format)
+# --------------------------------------------------------------------------
+
+def _exfat_ror32(v, n=1):
+    return ((v >> n) | ((v << (32 - n)) & 0xFFFFFFFF)) & 0xFFFFFFFF
+
+
+def _exfat_checksum32(data, skip=()):
+    c = 0
+    skip = set(skip)
+    for i, b in enumerate(data):
+        if i in skip:
+            continue
+        c = (_exfat_ror32(c) + b) & 0xFFFFFFFF
+    return c
+
+
+def _exfat_ror16(v, n=1):
+    return ((v >> n) | ((v << (16 - n)) & 0xFFFF)) & 0xFFFF
+
+
+def _exfat_name_hash(name):
+    # Stock firmware 0x4090d8ec folds each character through the up-case
+    # table and does two rotate16-add steps: low byte, then high byte.
+    # For ASCII (up-case entries 0x00XX) this is ROR16(ROR16(h)+up), ROR16+0.
+    h = 0
+    for ch in name:
+        u = ord(ch)
+        if 0x61 <= u <= 0x7A:
+            u -= 0x20
+        h = (_exfat_ror16(h) + (u & 0xFF)) & 0xFFFF
+        h = (_exfat_ror16(h) + ((u >> 8) & 0xFF)) & 0xFFFF
+    return h
+
+
+def _exfat_entry_checksum(entries):
+    c = 0
+    for idx, e in enumerate(entries):
+        for i, b in enumerate(e):
+            if idx == 0 and i in (2, 3):
+                continue
+            c = (_exfat_ror16(c) + b) & 0xFFFF
+    return c
+
+
+def _exfat_file_entries(name, attr, first_cluster, size):
+    """File (0x85) + Stream Extension (0xC0) + File Name (0xC1...) entries."""
+    u = name.encode("utf-16le")
+    chars = [u[i:i + 2] for i in range(0, len(u), 2)]
+    n = len(chars)
+    if not (1 <= n <= 255):
+        raise ValueError("exFAT name length out of range: %r" % name)
+    nname = (n + 14) // 15
+    fe = bytearray(32)
+    fe[0] = 0x85
+    fe[1] = 1 + nname
+    struct.pack_into("<H", fe, 4, attr)
+    ts = 0 | (((2026 - 1980) << 25 | 12 << 21 | 21 << 16))
+    struct.pack_into("<I", fe, 8, ts)
+    struct.pack_into("<I", fe, 12, ts)
+    struct.pack_into("<I", fe, 16, ts)
+    se = bytearray(32)
+    se[0] = 0xC0
+    se[1] = 0x01  # AllocationPossible, FAT chain
+    se[3] = n
+    struct.pack_into("<H", se, 4, _exfat_name_hash(name))
+    struct.pack_into("<Q", se, 8, size)
+    struct.pack_into("<I", se, 20, first_cluster)
+    struct.pack_into("<Q", se, 24, size)
+    entries = [fe, se]
+    for k in range(nname):
+        ne = bytearray(32)
+        ne[0] = 0xC1
+        for j in range(15):
+            idx = k * 15 + j
+            if idx < n:
+                ne[2 + j * 2:4 + j * 2] = chars[idx]
+        entries.append(ne)
+    ck = _exfat_entry_checksum(entries)
+    struct.pack_into("<H", fe, 2, ck)
+    return b"".join(bytes(e) for e in entries)
+
+
+def build_mbr_exfat(files, out_path, part_lba=63, part_secs=262272,
+                    cluster_shift=6):
+    """Real-camera-style exFAT card: MBR partition 0x07 at LBA 63, 32 KiB
+    clusters, long UTF-16LE names in root/sub-directory entries.
+
+    The stock firmware's FAT32 directory-next skips 0x0F LFN entries and only
+    returns 8.3 short names; its exFAT branch returns the UTF-16LE long name at
+    raw[14..], which Port's catalog.c expects. Pure Python, no mkfs.exfat.
+    """
+    SEC = 512
+    # part_secs=262272 makes ClusterCount 4096 (a multiple of 8): the stock
+    # exFAT directory scan (0x4090df30) miscomputes its bitmap remainder when
+    # ClusterCount % 8 != 0 and the bitmap is an exact sector multiple.
+    csize = (1 << cluster_shift) * SEC
+    part_off = part_lba * SEC
+    img = bytearray((part_lba + part_secs) * SEC)
+    if part_lba > 0:
+        mbr = bytearray(512)
+        pe = mbr[446:462]
+        pe[4] = 0x07
+        struct.pack_into("<II", pe, 8, part_lba, part_secs)
+        mbr[446:462] = pe
+        mbr[510:512] = b"\x55\xaa"
+        img[0:512] = mbr
+    fat_off = max(24, 1 << cluster_shift)
+    if fat_off % (1 << cluster_shift):
+        fat_off = ((fat_off + (1 << cluster_shift) - 1) // (1 << cluster_shift)) * (1 << cluster_shift)
+    heap_off = fat_off + 1
+    while True:
+        cluster_count = (part_secs - heap_off) // (1 << cluster_shift)
+        fat_len = ((cluster_count + 2) * 4 + SEC - 1) // SEC
+        new_heap = fat_off + fat_len
+        if new_heap % (1 << cluster_shift):
+            new_heap = ((new_heap + (1 << cluster_shift) - 1) // (1 << cluster_shift)) * (1 << cluster_shift)
+        if new_heap == heap_off:
+            break
+        heap_off = new_heap
+    cluster_count = (part_secs - heap_off) // (1 << cluster_shift)
+    fat_len = ((cluster_count + 2) * 4 + SEC - 1) // SEC
+    heap_off = fat_off + fat_len
+    if heap_off % (1 << cluster_shift):
+        heap_off = ((heap_off + (1 << cluster_shift) - 1) // (1 << cluster_shift)) * (1 << cluster_shift)
+    cluster_count = (part_secs - heap_off) // (1 << cluster_shift)
+    if cluster_count + 2 > fat_len * SEC // 4:
+        raise ValueError("exFAT geometry overflow")
+    fat = [0] * (cluster_count + 2)
+    fat[0], fat[1] = 0xFFFFFFF8, 0xFFFFFFFF
+    next_cluster = [2]
+    allocated = set()
+
+    def alloc(n):
+        if n <= 0:
+            return 0
+        first = next_cluster[0]
+        if first + n > cluster_count + 2:
+            raise ValueError("card full")
+        for k in range(n):
+            c = first + k
+            allocated.add(c)
+            fat[c] = (c + 1) if k < n - 1 else 0xFFFFFFFF
+        next_cluster[0] += n
+        return first
+
+    def cl_offset(c):
+        return part_off + heap_off * SEC + (c - 2) * csize
+
+    def clusters_for(nbytes):
+        return max(1, (nbytes + csize - 1) // csize)
+
+    # Allocation bitmap (one or more clusters) and up-case table (128 KiB).
+    bitmap_len = (cluster_count + 7) // 8
+    bitmap_first = alloc(clusters_for(bitmap_len))
+    upcase_data = bytearray(0x20000)
+    for c in range(0x10000):
+        struct.pack_into("<H", upcase_data, c * 2,
+                         c - 0x20 if 0x61 <= c <= 0x7A else c)
+    upcase_len = len(upcase_data)
+    upcase_first = alloc(clusters_for(upcase_len))
+
+    def dir_entry_count(node):
+        return sum(2 + (len(name) + 14) // 15 for name in node)
+
+    plan = {}
+
+    def allocate_tree(node, path, is_root=False):
+        nbytes = (3 if is_root else 0) * 32 + dir_entry_count(node) * 32
+        nclus = max(1, (nbytes + csize - 1) // csize)
+        plan[path] = (alloc(nclus), nclus, "dir", nbytes)
+        for name, val in node.items():
+            p = path + (name,)
+            if isinstance(val, dict):
+                allocate_tree(val, p, False)
+            else:
+                plan[p] = (alloc(clusters_for(len(val))), clusters_for(len(val)),
+                           "file", len(val))
+
+    allocate_tree(files, ())
+
+    def write_files(node, path):
+        for name, val in node.items():
+            p = path + (name,)
+            if isinstance(val, dict):
+                write_files(val, p)
+            elif len(val):
+                fc = plan[p][0]
+                img[cl_offset(fc):cl_offset(fc) + len(val)] = val
+
+    write_files(files, ())
+
+    def emit_dir(node, path, is_root=False):
+        ents = []
+        if is_root:
+            label = "FENESTRA"
+            le = bytearray(32)
+            le[0] = 0x83
+            le[1] = len(label)
+            lu = label.encode("utf-16le")
+            le[2:2 + len(lu)] = lu
+            ents.append(bytes(le))
+            be = bytearray(32)
+            be[0] = 0x81
+            struct.pack_into("<I", be, 20, bitmap_first)
+            struct.pack_into("<Q", be, 24, bitmap_len)
+            ents.append(bytes(be))
+            ue = bytearray(32)
+            ue[0] = 0x82
+            # Stock 0x4090c220 (exFAT up-case scan) accumulates the checksum
+            # while walking sectors but drops the final sector when
+            # UpcaseTableSize is an exact multiple of the sector size
+            # (observed 0xfaab54ff = checksum of all but the last 512 bytes).
+            ue_ck = _exfat_checksum32(upcase_data[:-SEC] if upcase_len % SEC == 0
+                                      else upcase_data)
+            struct.pack_into("<I", ue, 4, ue_ck)
+            struct.pack_into("<I", ue, 20, upcase_first)
+            struct.pack_into("<Q", ue, 24, upcase_len)
+            ents.append(bytes(ue))
+        dirs = []
+        for name, val in node.items():
+            p = path + (name,)
+            fc = plan[p][0]
+            if isinstance(val, dict):
+                ents.append(_exfat_file_entries(name, 0x10, fc, 0))
+                dirs.append((val, p))
+            else:
+                ents.append(_exfat_file_entries(name, 0x20, fc, len(val)))
+        blob = b"".join(ents)
+        fc, nclus, _, nbytes = plan[path]
+        if len(blob) > nclus * csize:
+            raise ValueError("exFAT directory %r overflow" % (path,))
+        img[cl_offset(fc):cl_offset(fc) + len(blob)] = blob
+        for val, p in dirs:
+            emit_dir(val, p, False)
+
+    emit_dir(files, (), True)
+
+    bm = bytearray(bitmap_len)
+    for c in allocated:
+        idx = c - 2
+        if 0 <= idx < cluster_count:
+            bm[idx >> 3] |= (1 << (idx & 7))
+    img[cl_offset(bitmap_first):cl_offset(bitmap_first) + len(bm)] = bm
+    img[cl_offset(upcase_first):cl_offset(upcase_first) + upcase_len] = upcase_data
+    fat_bytes = b"".join(struct.pack("<I", v) for v in fat)
+    img[part_off + fat_off * SEC:part_off + fat_off * SEC + len(fat_bytes)] = fat_bytes
+
+    bs = bytearray(512)
+    bs[0:3] = b"\xeb\x76\x90"
+    bs[3:11] = b"EXFAT   "
+    struct.pack_into("<Q", bs, 64, part_lba)
+    struct.pack_into("<Q", bs, 72, part_secs)
+    struct.pack_into("<I", bs, 80, fat_off)
+    struct.pack_into("<I", bs, 84, fat_len)
+    struct.pack_into("<I", bs, 88, heap_off)
+    struct.pack_into("<I", bs, 92, cluster_count)
+    struct.pack_into("<I", bs, 96, plan[()][0])
+    struct.pack_into("<I", bs, 100, 0x12345678)
+    struct.pack_into("<H", bs, 104, 0x0100)
+    struct.pack_into("<H", bs, 106, 0)
+    bs[108] = 9
+    bs[109] = cluster_shift
+    bs[110] = 1
+    bs[111] = 0x80
+    bs[112] = min(100, (len(allocated) * 100) // max(1, cluster_count))
+    bs[510:512] = b"\x55\xaa"
+    region = bytearray(12 * SEC)
+    region[0:512] = bs
+    for n in range(1, 9):
+        region[n * SEC + 510:n * SEC + 512] = b"\x55\xaa"
+    # The exFAT boot checksum skips VolumeFlags (106-107) and PercentInUse
+    # (112) in the Main Boot Sector; the stock parser enforces this.
+    ck = _exfat_checksum32(region[0:11 * SEC], skip=(106, 107, 112))
+    for n in range(128):
+        struct.pack_into("<I", region, 11 * SEC + n * 4, ck)
+    img[part_off:part_off + 12 * SEC] = region
+    img[part_off + 12 * SEC:part_off + 24 * SEC] = region
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    Path(out_path).write_bytes(img)
+    return {"image": str(out_path), "size": len(img), "clusters": cluster_count,
+            "filesystem": "mbr-exfat", "partition_lba": part_lba,
+            "cluster_size": csize, "root_cluster": plan[()][0]}
+
+
+def exfat_files(image_path, part_lba=63):
+    """{dir/name: bytes} of everything on a virtual exFAT card (read-only)."""
+    raw = Path(image_path).read_bytes()
+    p0 = part_lba * 512
+    bs = raw[p0:p0 + 512]
+    if bs[3:11] != b"EXFAT   ":
+        raise ValueError("not an exFAT boot sector")
+    csize = 512 << bs[109]
+    fat_off = struct.unpack_from("<I", bs, 80)[0]
+    heap_off = struct.unpack_from("<I", bs, 88)[0]
+    root_cluster = struct.unpack_from("<I", bs, 96)[0]
+    fat_base = p0 + fat_off * 512
+    heap_base = p0 + heap_off * 512
+
+    def chain(first, length=None):
+        if not first:
+            return []
+        out = []
+        c = first
+        limit = 1 << 20
+        while c >= 2 and c < 0xFFFFFFF8 and len(out) < limit:
+            out.append(c)
+            if length is not None and len(out) * csize >= length:
+                break
+            nxt = struct.unpack_from("<I", raw, fat_base + c * 4)[0]
+            if nxt in (0, 0xFFFFFFFF) or nxt < 2:
+                break
+            c = nxt
+        return out
+
+    def read_chain(clusters, length=None):
+        data = b"".join(raw[heap_base + (c - 2) * csize:
+                              heap_base + (c - 1) * csize] for c in clusters)
+        return data[:length] if length is not None else data
+
+    out = {}
+
+    def walk(first, prefix, length=None):
+        data = read_chain(chain(first, length), length)
+        i = 0
+        while i + 32 <= len(data):
+            e = data[i:i + 32]
+            et = e[0]
+            if et == 0x85:
+                sec_count = e[1]
+                attr = struct.unpack_from("<H", e, 4)[0]
+                if i + (1 + sec_count) * 32 > len(data):
+                    break
+                se = data[i + 32:i + 64]
+                if se[0] != 0xC0:
+                    i += 32
+                    continue
+                name_len = se[3]
+                first_c = struct.unpack_from("<I", se, 20)[0]
+                data_len = struct.unpack_from("<Q", se, 24)[0]
+                flags = se[1]
+                u16 = b""
+                nent = (name_len + 14) // 15
+                for k in range(nent):
+                    ne = data[i + (2 + k) * 32:i + (3 + k) * 32]
+                    if ne[0] != 0xC1:
+                        break
+                    u16 += bytes(ne[2:32])
+                name = u16[:name_len * 2].decode("utf-16le", "replace")
+                if data_len and not (flags & 0x02) and not (attr & 0x10):
+                    clusters = chain(first_c, data_len)
+                elif attr & 0x10:
+                    clusters = chain(first_c)
+                else:
+                    clusters = [first_c] if first_c else []
+                if attr & 0x10:
+                    walk(first_c, (prefix + "/" + name).lstrip("/"))
+                else:
+                    out[(prefix + "/" + name).lstrip("/")] = read_chain(clusters, data_len)
+                i += (1 + sec_count) * 32
+                continue
+            i += 32
+
+    walk(root_cluster, "")
+    return out
+
+
 def cmd_card(a):
     tree = {}
     fen = {}
@@ -734,6 +1102,8 @@ def cmd_card(a):
     def build_chosen(tree, out):
         if a.fs == "mbr-fat32":
             return build_mbr_fat32(tree, out)
+        if a.fs == "exfat":
+            return build_mbr_exfat(tree, out)
         if a.fs == "sd-fat32":
             # 128 MiB power-of-two disk (QEMU SD requirement): keep the real
             # card's MBR partition start at LBA 63 and fit 262081 sectors.
@@ -854,10 +1224,23 @@ def cmd_run(a):
            "-qmp", "tcp:127.0.0.1:%d,server=on,wait=off" % a.port,
            "-action", "shutdown=pause"]
     if a.card:
-        cmd += ["-drive", "if=none,id=cf,file=%s,format=raw" %
-                absf(a.card),
-                "-device", "nvme,drive=cf,serial=Z63CF0001,"
-                "bus=dw-pcie,addr=0"]
+        throttle = getattr(a, "card_throttle", None)
+        if throttle:
+            # Real-card speed: the CFexpress slot is served through a throttle
+            # group (iops-read,iops-write,bps-read,bps-write) so guest I/O waits
+            # like it does on the camera. Values come from LOADTIME.TXT.
+            iops_r, iops_w, bps_r, bps_w = throttle
+            cmd += ["-object",
+                    "throttle-group,id=cardtg,x-iops-read=%d,x-iops-write=%d,"
+                    "x-bps-read=%d,x-bps-write=%d" % (iops_r, iops_w, bps_r, bps_w),
+                    "-blockdev", "driver=file,filename=%s,node-name=cardfile" % absf(a.card),
+                    "-blockdev", "driver=throttle,node-name=cardth,throttle-group=cardtg,file=cardfile",
+                    "-device", "nvme,drive=cardth,serial=Z63CF0001,bus=dw-pcie,addr=0"]
+        else:
+            cmd += ["-drive", "if=none,id=cf,file=%s,format=raw" %
+                    absf(a.card),
+                    "-device", "nvme,drive=cf,serial=Z63CF0001,"
+                    "bus=dw-pcie,addr=0"]
     if a.sd_image:
         cmd += ["-drive", "if=sd,file=%s,format=raw" %
                 absf(a.sd_image)]
@@ -872,7 +1255,9 @@ def cmd_run(a):
     result = {"cmd": cmd}
     try:
         q = None
-        deadline = time.time() + 20
+        # A busy host can take >20 s to launch QEMU; the wait is free when
+        # QMP answers at once.
+        deadline = time.time() + 60
         while time.time() < deadline:
             try:
                 q = Qmp(a.port)
@@ -923,7 +1308,7 @@ def cmd_run(a):
                         "worker_count": pv[35],
                         "cleanup_claimed": pv[36],
                         "nvm_guard_latched": pv[37],
-                        "workers": hex((pv[41] << 40) | pv[40]),
+                        "workers": hex((pv[41] << 32) | pv[40]),
                         "video_lock": pv[42],
                         "video_revision": pv[43],
                     }
@@ -959,7 +1344,7 @@ def cmd_run(a):
                         "menu": hex((pv[33] << 32) | pv[32]),
                         "catalog_lock": pv[34],
                         "worker_count": pv[35],
-                        "workers": hex((pv[41] << 40) | pv[40]),
+                        "workers": hex((pv[41] << 32) | pv[40]),
                         "maintenance_ticks": q.mem(base + 0x6bc, 1),
                     }
             result["after_keys"] = after
@@ -1008,7 +1393,8 @@ def main():
     p.add_argument("--wlm", action="append")
     p.add_argument("--layout", choices=["plugins", "root", "both"],
                    default="plugins")
-    p.add_argument("--fs", choices=["mbr-fat32", "sd-fat32", "sd-raw-fat32", "fat16"],
+    p.add_argument("--fs", choices=["mbr-fat32", "exfat", "sd-fat32",
+                                    "sd-raw-fat32", "fat16"],
                    default="mbr-fat32")
     p.add_argument("--extra", action="append",
                    help="FENESTRA\\<name>=<path> extra file (e.g. S_236BBD.0=...)")
