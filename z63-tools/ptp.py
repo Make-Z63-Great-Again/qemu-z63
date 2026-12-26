@@ -9,11 +9,14 @@
     ptp.py <server> raw <opcode> [p...]  one operation, its response
 
 <server> is what usbip= was given: a unix socket path, unix:<path>, or
-host:port. A reply that takes longer than $PTP_TIMEOUT seconds (30) ends
-the run. This is a USB/IP client (the protocol of Linux's vhci-hcd)
-speaking USB to the camera itself -- descriptors, SET_CONFIGURATION, then
-PTP containers on the Still Image interface's bulk endpoints -- for hosts
-that have no vhci-hcd. On Linux, `usbip attach -r <host> -b 1-1` (with
+host:port. The first GetDeviceInfo or OpenSession command can wait up to
+180 s for a cold guest to arm bulk OUT. Other replies use 30 s. Setting
+$PTP_TIMEOUT overrides both limits. A cold boot needs a virtual NAND
+provisioned with the matching Linux image even if USB already enumerates.
+This client speaks the same USB/IP
+protocol as Linux vhci-hcd. It handles descriptors, SET_CONFIGURATION and
+PTP containers on the Still Image interface's bulk endpoints directly.
+On Linux, `usbip attach -r <host> -b 1-1` (with
 usbip=tcp:<addr>:3240) and gphoto2 should do the same; that is not tried.
 
 `capture` is Nikon's InitiateCaptureRecInMedia (0x9207: no AF, to the
@@ -22,6 +25,7 @@ the object list until the new image is in it. On this machine a release only com
 d6 Shutter type = Electronic shutter, which does not persist across boots.
 """
 import os
+import select
 import socket
 import struct
 import sys
@@ -81,13 +85,17 @@ class UsbIp:
         dev = self.recvn(312)
         self.vid, self.pid = struct.unpack(">HH", dev[300:304])
 
-    def submit(self, ep, direction, length=0, setup=b"\0" * 8, data=b""):
+    def submit(self, ep, direction, length=0, setup=b"\0" * 8, data=b"", *, boot=False):
         """ep: endpoint number; direction 1 = IN. Returns (status, data)."""
         self.seq += 1
         hdr = struct.pack(">IIIII", 1, self.seq, 0x00010002, direction, ep)
         hdr += struct.pack(">IiiiI", 0, length if direction else len(data),
                            0, 0, 0) + setup
         self.s.sendall(hdr + (data if not direction else b""))
+        # Enumeration can precede the guest's first bulk OUT request by minutes.
+        if boot and not select.select([self.s], [], [], 180)[0]:
+            self.s.close()
+            raise TimeoutError("PTP startup timed out waiting for bulk OUT. Check the guest Linux image.")
         while True:
             r = self.recvn(48)
             cmd, seq = struct.unpack(">II", r[:8])
@@ -108,8 +116,8 @@ class UsbIp:
                           (bmRequestType, bRequest, st))
         return d
 
-    def bulk_out(self, ep, data):
-        st, _ = self.submit(ep, 0, data=data)
+    def bulk_out(self, ep, data, *, boot=False):
+        st, _ = self.submit(ep, 0, data=data, boot=boot)
         if st:
             raise IOError("bulk OUT ep %d failed: %d" % (ep, st))
 
@@ -156,7 +164,9 @@ class Ptp:
         cmd = struct.pack("<IHHI", 12 + 4 * len(params), PTP_CMD, op,
                           self.tid) + b"".join(struct.pack("<I", p)
                                                for p in params)
-        self.u.bulk_out(self.ep_out, cmd)
+        boot = (self.tid == 1 and op in (OP_GET_DEVICE_INFO, OP_OPEN_SESSION)
+                and data is None and "PTP_TIMEOUT" not in os.environ)
+        self.u.bulk_out(self.ep_out, cmd, boot=boot)
         if data is not None:
             self.u.bulk_out(self.ep_out, struct.pack(
                 "<IHHI", 12 + len(data), PTP_DATA, op, self.tid) + data)
