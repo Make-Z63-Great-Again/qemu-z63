@@ -67,14 +67,24 @@ class UsbIp:
         self.seq = 0
         self.import_device()
 
-    def recvn(self, n):
-        b = b""
-        while len(b) < n:
-            c = self.s.recv(n - len(b))
-            if not c:
-                raise IOError("USB/IP server closed the connection")
-            b += c
-        return b
+    def recvn(self, n, deadline=None):
+        timeout = self.s.gettimeout()
+        if deadline is None:
+            deadline = time.monotonic() + timeout
+        buf = bytearray()
+        try:
+            while len(buf) < n:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("USB/IP reply timed out")
+                self.s.settimeout(remaining)
+                chunk = self.s.recv(n - len(buf))
+                if not chunk:
+                    raise IOError("USB/IP server closed the connection")
+                buf.extend(chunk)
+        finally:
+            self.s.settimeout(timeout)
+        return bytes(buf)
 
     def import_device(self):
         self.s.sendall(struct.pack(">HHI", USBIP_VERSION, 0x8003, 0) +
@@ -85,24 +95,22 @@ class UsbIp:
         dev = self.recvn(312)
         self.vid, self.pid = struct.unpack(">HH", dev[300:304])
 
-    def submit(self, ep, direction, length=0, setup=b"\0" * 8, data=b"", *, boot=False):
+    def submit(self, ep, direction, length=0, setup=b"\0" * 8, data=b"", *, boot=False, deadline=None):
         """ep: endpoint number; direction 1 = IN. Returns (status, data)."""
         self.seq += 1
         hdr = struct.pack(">IIIII", 1, self.seq, 0x00010002, direction, ep)
-        hdr += struct.pack(">IiiiI", 0, length if direction else len(data),
-                           0, 0, 0) + setup
+        amount = length if direction else len(data)
+        hdr += struct.pack(">IiiiI", 0, amount, 0, 0, 0) + setup
         self.s.sendall(hdr + (data if not direction else b""))
         # Enumeration can precede the guest's first bulk OUT request by minutes.
         if boot and not select.select([self.s], [], [], 180)[0]:
-            self.s.close()
             raise TimeoutError("PTP startup timed out waiting for bulk OUT. Check the guest Linux image.")
-        while True:
-            r = self.recvn(48)
-            cmd, seq = struct.unpack(">II", r[:8])
-            status, actual = struct.unpack(">ii", r[20:28])
-            payload = self.recvn(actual) if direction and actual > 0 else b""
-            if cmd == 3 and seq == self.seq:
-                return status, payload
+        r = self.recvn(48, deadline)
+        cmd, seq = struct.unpack_from(">II", r)
+        status, actual = struct.unpack_from(">ii", r, 20)
+        if cmd != 3 or seq != self.seq or not 0 <= actual <= amount:
+            raise IOError("USB/IP reply identity or length differs")
+        return status, self.recvn(actual, deadline) if direction and actual else b""
 
     def control(self, bmRequestType, bRequest, wValue, wIndex, data_or_len):
         setup_in = bmRequestType & 0x80
@@ -122,13 +130,19 @@ class UsbIp:
             raise IOError("bulk OUT ep %d failed: %d" % (ep, st))
 
     def bulk_in(self, ep, length):
-        st, d = self.submit(ep, 1, length)
-        if st:
-            raise IOError("bulk IN ep %d failed: %d" % (ep, st))
-        return d
+        deadline = time.monotonic() + self.s.gettimeout()
+        while time.monotonic() < deadline:
+            st, data = self.submit(ep, 1, length, deadline=deadline)
+            if st:
+                raise IOError("bulk IN ep %d failed: %d" % (ep, st))
+            if data:
+                return data
+        raise TimeoutError("PTP bulk IN timed out waiting for data")
 
 
 class Ptp:
+    tainted = False
+
     def __init__(self, where):
         self.u = UsbIp(where)
         dev = self.u.control(0x80, 6, 0x0100, 0, 18)
@@ -160,6 +174,16 @@ class Ptp:
         self.vid, self.pid = struct.unpack("<HH", dev[8:12])
 
     def transaction(self, op, params=(), data=None, want_data=True):
+        if self.tainted:
+            raise RuntimeError("PTP transport closed or uncertain")
+        try:
+            return self._exchange(op, params, data)
+        except BaseException:
+            self.tainted = True
+            self.u.s.close()
+            raise
+
+    def _exchange(self, op, params, data):
         self.tid += 1
         cmd = struct.pack("<IHHI", 12 + 4 * len(params), PTP_CMD, op,
                           self.tid) + b"".join(struct.pack("<I", p)
@@ -170,25 +194,29 @@ class Ptp:
         if data is not None:
             self.u.bulk_out(self.ep_out, struct.pack(
                 "<IHHI", 12 + len(data), PTP_DATA, op, self.tid) + data)
-        payload = b""
+        payload = None
+        buf = bytearray()
         while True:
-            c = self.u.bulk_in(self.ep_in, 512 * 1024)
-            if len(c) < 12:
-                continue                      # a zero-length packet
-            ln, ty, code, tid = struct.unpack("<IHHI", c[:12])
+            while len(buf) < 12:
+                buf.extend(self.u.bulk_in(self.ep_in, 512 * 1024))
+            ln, ty, code, tid = struct.unpack_from("<IHHI", buf)
+            if tid != self.tid or ln < 12:
+                raise ValueError("PTP response identity or length differs")
             if ty == PTP_DATA:
-                buf = c
-                while len(buf) < ln:
-                    more = self.u.bulk_in(self.ep_in,
-                                          min(ln - len(buf), 4 << 20))
-                    if not more:
-                        break
-                    buf += more
-                payload = buf[12:ln]
+                if code != op or payload is not None or data is not None:
+                    raise ValueError("unexpected PTP data container")
+            elif ty != PTP_RESP or ln > 32 or (ln - 12) % 4:
+                raise ValueError("invalid PTP response")
+            while len(buf) < ln:
+                buf.extend(self.u.bulk_in(self.ep_in, min(ln - len(buf), 4 << 20)))
+            if ty == PTP_DATA:
+                payload = bytes(memoryview(buf)[12:ln])
+                del buf[:ln]
                 continue
-            if ty == PTP_RESP:
-                rparams = struct.unpack("<%dI" % ((ln - 12) // 4), c[12:ln])
-                return code, rparams, payload
+            if len(buf) != ln:
+                raise ValueError("unsolicited PTP data after response")
+            rparams = struct.unpack_from("<%dI" % ((ln - 12) // 4), buf, 12)
+            return code, rparams, payload or b""
 
     def open(self):
         code, _, _ = self.transaction(OP_OPEN_SESSION, (1,))
@@ -196,7 +224,8 @@ class Ptp:
             raise IOError("OpenSession: 0x%04x" % code)
 
     def close(self):
-        self.transaction(OP_CLOSE_SESSION)
+        if not self.tainted:
+            self.transaction(OP_CLOSE_SESSION)
 
 
 def ptp_string(b, o):
