@@ -1,5 +1,6 @@
 node_modules/
 /dist/
 /build/
+/resources/icon.png
 /.mygo/
 mygo_windows_*.syso

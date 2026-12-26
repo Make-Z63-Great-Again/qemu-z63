@@ -19,7 +19,7 @@ export async function monitor(canvas: HTMLCanvasElement, ready: () => void) {
   let seq = 0n;
   for (;;) {
     try {
-      const r = await fetch(`frame://localhost/next?after=${seq}`, {cache: "no-store"});
+      const r = await fetch(`frame://127.0.0.1/next?after=${seq}`, {cache: "no-store"});
       const buf = await r.arrayBuffer();
       const f = frameHeader(buf);
       seq = f.seq;

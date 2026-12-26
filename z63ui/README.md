@@ -20,9 +20,9 @@
 
 ```sh
 ./run-z63ui.command --help
-./run-z63ui.command --dry-run --eg ./test/eg.bi
+./run-z63ui.command --dry-run --eg ./test/payload.bi
 ./run-z63ui.command \
-    --eg ./test/eg.bi \
+    --eg ./test/payload.bi \
     --li ./test/li.bi \
     --ex ./test/ex.bi \
     --snor_user ./test/snor.bin \

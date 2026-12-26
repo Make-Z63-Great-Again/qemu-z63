@@ -35,8 +35,8 @@ type frame struct {
 }
 
 // live follows one of the current run's live files and serves it to the
-// camera page: frame://localhost/next?after=<seq> for the scanout,
-// frame://localhost/top/next for the control panel (main.go).
+// camera page: frame://127.0.0.1/next?after=<seq> for the scanout,
+// frame://127.0.0.1/top/next for the control panel (main.go).
 type live struct {
 	mu   sync.Mutex
 	path string
@@ -181,11 +181,11 @@ func (l *live) current() frame {
 	return l.cur
 }
 
-// ServeHTTP answers frame://localhost/next?after=<seq>: as soon as the
+// ServeHTTP answers frame://127.0.0.1/next?after=<seq>: as soon as the
 // picture differs from <seq>, or after a second with no pixels, a
 // 36-byte header -- "Z63F", u32 flags (1: RGBA pixels follow), u64 seq,
 // u32 width, u32 height, u64 frames composed, u32 note length -- then the
-// note and the pixels. frame://localhost/png is the picture as a PNG.
+// note and the pixels. frame://127.0.0.1/png is the picture as a PNG.
 func (l *live) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Cache-Control", "no-store")
