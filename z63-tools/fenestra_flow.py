@@ -1151,8 +1151,8 @@ class Qmp:
         r = self.cmd("human-monitor-command", **{"command-line": line})
         return r if isinstance(r, str) else json.dumps(r)
 
-    def mem(self, addr, n):
-        ret = self.hmp("x/%dwx %#x" % (n, addr))
+    def mem(self, addr, n, *, physical=False):
+        ret = self.hmp(("xp" if physical else "x") + "/%dwx %#x" % (n, addr))
         words = []
         for line in ret.splitlines():
             if ":" in line:
@@ -1168,6 +1168,7 @@ class Qmp:
 
 
 def cmd_run(a):
+    probe = getattr(a, "port_probe", None)
     fixtures = Path(a.fixtures) if a.fixtures else None
     run = Path(a.run_dir)
     run.mkdir(parents=True, exist_ok=True)
@@ -1246,6 +1247,8 @@ def cmd_run(a):
                 absf(a.sd_image)]
     if getattr(a, "icount", None) is not None:
         cmd += ["-icount", "shift=%d,sleep=off" % a.icount]
+    if probe and probe.gdb_port:
+        cmd += ["-gdb", "tcp:127.0.0.1:%d" % probe.gdb_port]
     env = dict(os.environ)
     if os.environ.get("FENESTRA_LLVM_BIN"):
         env["PATH"] = os.environ["FENESTRA_LLVM_BIN"] + ";" + env.get("PATH", "")
@@ -1268,17 +1271,25 @@ def cmd_run(a):
             raise SystemExit("QMP did not come up")
         t0 = time.time()
         ready = None
+        early = probe and probe.early
+        start_probe = False
         while time.time() - t0 < a.timeout and p.poll() is None:
-            v = q.mem(0x401ff000, 1)
+            v = q.mem(0x401ff000, 8 if early else 1)
             if v and v[0] in (2, 4):
                 ready = round(time.time() - t0, 2)
+                start_probe = probe and v[0] == 4
                 break
-            time.sleep(0.5)
-        if ready is not None and getattr(a, "settle", 0):
+            if early and len(v) == 8 and v[0] == 3 and v[2] and v[5] >= 7 and v[1] & (1 << 13):
+                start_probe = True
+                break
+            time.sleep(0.01 if early and v and v[0] else 0.1 if early else 0.5)
+        if start_probe:
+            result["port_state"] = probe(q, a.timeout, a.settle)
+        elif ready is not None and getattr(a, "settle", 0):
             time.sleep(a.settle)
         result["ready_seconds"] = ready
         result["qemu_exited"] = p.poll()
-        v = q.mem(0x401ff000, 40)
+        v = probe.control(q, 40) if start_probe else q.mem(0x401ff000, 40)
         result["ctrl"] = [hex(x) for x in v]
         if len(v) >= 40:
             result["phase"] = v[0]
@@ -1291,7 +1302,7 @@ def cmd_run(a):
             alias = (v[11] << 32) | v[10]
             if alias and alias != 0x401ff000:
                 result["alias_ctrl"] = [hex(x) for x in q.mem(alias, 40)]
-            if v[2]:
+            if v[2] and not probe:
                 base = (v[3] << 32) | v[2]
                 pv = q.mem(base, 64)
                 tail = q.mem(base + 0x6b8, 4)
@@ -1330,7 +1341,7 @@ def cmd_run(a):
                 time.sleep(a.key_delay)
             v2 = q.mem(0x401ff000, 40)
             after = {"ctrl": [hex(x) for x in v2]}
-            if len(v2) >= 40 and v2[2]:
+            if len(v2) >= 40 and v2[2] and not probe:
                 base = (v2[3] << 32) | v2[2]
                 pv = q.mem(base, 64)
                 if len(pv) >= 44:

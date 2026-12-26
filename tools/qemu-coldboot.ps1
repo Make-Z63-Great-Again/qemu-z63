@@ -7,7 +7,8 @@ Z6III QEMU model (serialized by FENESTRA_QEMU_LOCK) and prints
 phase/stage/result/ready plus whatever the guest wrote back to the card
 (BOOTDIAG.TXT, LOADTIME.TXT, GATE.CFG). Never touches a physical card or
 physical drive, Flash, NOR, NAND or NVM: the card is a file under <Work>.
-Pass = phase 4, result 0 and no guest serial exception.
+-PortV3 checks startup, menu and workers. -WarmCycles uses the matching
+-PortElf to inject shutdown and wake, optionally during the first load.
 #>
 [CmdletBinding()]
 param(
@@ -16,6 +17,11 @@ param(
     [int]$TimeoutSec = 90,
     [ValidateSet('', 'all-off-cold', 'all-on-cold', 'module-fault-recovery')]
     [string]$Scenario = '',
+    [string]$Loader = '',
+    [switch]$PortV3,
+    [ValidateRange(0,10)][int]$WarmCycles = 0,
+    [string]$PortElf = '',
+    [switch]$ShutdownDuringLoad,
     [switch]$InjectAppReady,
     [ValidateSet('', '0', '1')]
     [string]$Master = '',
@@ -32,8 +38,10 @@ $Python = if ($env:FENESTRA_PYTHON) { $env:FENESTRA_PYTHON } else { (Get-Command
 if (-not $Python) { throw "python not found, set FENESTRA_PYTHON" }
 $LockPath = if ($env:FENESTRA_QEMU_LOCK) { $env:FENESTRA_QEMU_LOCK } else { Join-Path $env:TEMP 'qemu-z63.lock' }
 
+foreach ($path in @($Pkg, $Work, $Loader, $PortElf)) {
+    if ($path -and [IO.Path]::GetFullPath($path) -match '^(?:[Ee]:|\\)') { throw "Refusing path $path" }
+}
 $PkgFull = [IO.Path]::GetFullPath($Pkg)
-if ($PkgFull -match '^[Ee]:') { throw "Refusing drive E: $PkgFull" }
 if (-not (Test-Path -LiteralPath (Join-Path $PkgFull 'FENESTRA\BOOT.BIN') -PathType Leaf)) {
     throw "package missing FENESTRA\BOOT.BIN: $PkgFull"
 }
@@ -64,6 +72,11 @@ try {
     $pyArgs = @('-B', (Join-Path $PSScriptRoot 'qemu-coldboot.py'), '--pkg', $PkgFull,
         '--work', $WorkFull, '--timeout', [string]$TimeoutSec, '--fs', $Fs)
     if ($Scenario) { $pyArgs += @('--scenario', $Scenario) }
+    if ($Loader) { $pyArgs += @('--loader', [IO.Path]::GetFullPath($Loader)) }
+    if ($PortV3) { $pyArgs += '--port-v3' }
+    if ($WarmCycles) { $pyArgs += @('--warm-cycles', [string]$WarmCycles) }
+    if ($PortElf) { $pyArgs += @('--port-elf', [IO.Path]::GetFullPath($PortElf)) }
+    if ($ShutdownDuringLoad) { $pyArgs += '--shutdown-during-load' }
     if ($InjectAppReady) { $pyArgs += '--inject-app-ready' }
     if ($MachineExtra) { $pyArgs += @('--machine-extra', $MachineExtra) }
     if ($ExpectWorkers -ge 0) { $pyArgs += @('--expect-workers', [string]$ExpectWorkers) }
@@ -77,6 +90,7 @@ try {
     }
     $json = & $Python @pyArgs
     $code = $LASTEXITCODE
+    if (-not $json) { throw "Cold boot did not produce a result (exit $code)" }
     $s = ($json -join "`n") | ConvertFrom-Json
     if ($InjectAppReady) {
         Write-Host ("inject: step={0} app_ready_ok={1} idle_attempts={2} detached={3} error={4}" -f `
@@ -108,9 +122,18 @@ try {
                 $ex.ec, $ex.esr, $ex.far, $ex.x24, $ex.pc, $ex.task, $ex.fault29_signature)
         }
     }
-    Write-Host ("phase={0} stage={1} result={2} ready={3}s worker_count={4} journal={5}" -f `
-        $s.phase, $s.stage, $s.result, $s.ready, $s.worker_count, $s.journal_status)
+    $ready = if ($null -ne $s.ready) { "$($s.ready)s" } else { 'not-sampled' }
+    Write-Host ("phase={0} stage={1} result={2} ready={3} worker_count={4}" -f `
+        $s.phase, $s.stage, $s.result, $ready, $s.worker_count)
+    if ($null -ne $s.journal_status) { Write-Host "journal=$($s.journal_status)" }
     Write-Host ("BOOTDIAG: " + $bootdiag)
+    if ($s.port_v3) {
+        Write-Host ("Port v3 pass={0} error={1}" -f $s.port_v3.pass, $s.port_v3.error)
+        foreach ($failure in $s.port_v3.bootrec_errors) { Write-Host "BOOTREC: $failure" }
+        foreach ($cycle in $s.port_v3.cycles) {
+            Write-Host ("injected shutdown/wake armed={0} warm_count={1} menu={2} modules={3}" -f $cycle.off.armed, $cycle.resumed.warm_count, $cycle.resumed.menu_attached, $cycle.resumed.modules)
+        }
+    }
     if ($s.loadtime) { Write-Host ("LOADTIME: " + (($s.loadtime -replace "`n", ' | ').Trim(' |'))) }
     Write-Host ("details: " + (Join-Path $WorkFull 'coldboot.json'))
     if ($code -ne 0) { Write-Host ("FAIL drive={0} gate={1} diag={2}" -f $s.drive, $s.gate, ($s.diag -join ',')) }

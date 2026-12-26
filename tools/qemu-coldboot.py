@@ -198,19 +198,24 @@ def build_mbr_fat32(flow, tree, out_path, part_lba=PART_LBA, part_secs=262144):
     Path(out_path).write_bytes(img)
 
 
-def ensure_installed(work):
+def ensure_installed(work, loader=None):
     if FIXTURES is None:
         raise SystemExit("FENESTRA_FIXTURES is required")
-    """(installed EG, plugin store) for the fixture loader; built once per work dir."""
+    stock = os.environ.get("FENESTRA_Z63_ORIGINAL")
+    if not stock:
+        candidates = [p for p in FIXTURES.glob("*.bi") if b"Ver.02.01.i0" in p.read_bytes()]
+        if len(candidates) != 1:
+            raise SystemExit("set FENESTRA_Z63_ORIGINAL to the matching private image")
+        stock = str(candidates[0])
+    # A retained work directory can be reused with a different loader.
     eg, store = work / "eg.installed.bin", work / "plugin-store.bin"
-    if not (eg.exists() and store.exists()):
-        saved, sys.stdout = sys.stdout, None  # cmd_install prints its own JSON
-        try:
-            load_flow().cmd_install(argparse.Namespace(
-                zplugin=str(FIXTURES / "loader.zplugin"), eg=str(FIXTURES / "eg.bi"),
-                out_eg=str(eg), store=str(store), model="Z6III", fw_identity="0x00020001"))
-        finally:
-            sys.stdout = saved
+    saved, sys.stdout = sys.stdout, None  # cmd_install prints its own JSON
+    try:
+        load_flow().cmd_install(argparse.Namespace(
+            zplugin=str(loader or FIXTURES / "loader.zplugin"), eg=stock,
+            out_eg=str(eg), store=str(store), model="Z6III", fw_identity="0x00020001"))
+    finally:
+        sys.stdout = saved
     return eg, store
 
 
@@ -354,13 +359,48 @@ class GuestCall:
 
     RET = CTRL
 
-    def __init__(self, gdb_port, timeout=30, max_attempts=400, dwell=0.03):
+    def __init__(self, gdb_port, timeout=30, max_attempts=400, dwell=0.03, task_delay=None):
         self.r = Rsp(gdb_port, timeout)
+        try:
+            self._attach(task_delay, max_attempts, dwell)
+        except Exception:
+            self.close()
+            raise
+
+    def _attach(self, task_delay, max_attempts, dwell):
         r = self.r
         r.cmd("qSupported:multiprocess+")
         stop = r.cmd("?")
         if stop[:1] not in "TSC":
             raise RuntimeError("gdb '?' returned %r" % stop)
+        if task_delay:
+            # A task may call the RTOS allocator and scheduler. Idle cannot.
+            bp = "1,%x,4" % task_delay
+            if r.cmd("Z" + bp) != "OK":
+                raise RuntimeError("cannot break at RTOS delay")
+            try:
+                stop = r.wait_stop(timeout=10)
+                match = re.search(r"thread:([^;]+);", stop or "")
+                if not match or r.cmd("Hg" + match[1]) != "OK":
+                    raise RuntimeError("no RTOS task at delay")
+                self.thread = match[1]
+                self.saved = r.cmd("g")
+                self.sp = self._field(self.saved, 31)
+                if (self._field(self.saved, 32) != task_delay or self.sp % 16
+                        or not 0xa00000000 < self.sp < 0xa40000000):
+                    raise RuntimeError("invalid RTOS context")
+            finally:
+                if r.cmd("z" + bp) != "OK":
+                    raise RuntimeError("cannot remove RTOS breakpoint")
+        else:
+            self._idle(max_attempts, dwell)
+        alias = struct.unpack("<Q", self.read(CTRL + 40, 8))[0]
+        self.MSG = ((alias if alias and alias != CTRL else CTRL) + MSG_OFFSET) & ~0x7
+        if not r.cmd("Z1,%x,4" % self.RET).startswith("OK"):
+            raise RuntimeError("can't insert return breakpoint")
+
+    def _idle(self, max_attempts, dwell):
+        r = self.r
         # QEMU gdb thread N is CPU N-1. CPU0 (thread "1") is sampled until it
         # sits at its idle WFI loop, so the injected call runs from a quiescent
         # task context instead of an arbitrary thread holding RTOS locks.
@@ -390,16 +430,8 @@ class GuestCall:
                 self.idle_pc, self.idle_sp = pc, sp
                 break
         if self.saved is None:
-            try:
-                r.close(detach=False)
-            except OSError:
-                pass
             raise RuntimeError("CPU0 did not reach idle PC %#x (last=%r)" % (IDLE_PC, last))
         self.sp = self.idle_sp & ~0xf
-        alias = struct.unpack("<Q", self.read(CTRL + 40, 8))[0]
-        self.MSG = ((alias if alias and alias != CTRL else CTRL) + MSG_OFFSET) & ~0x7
-        if not r.cmd("Z1,%x,4" % self.RET).startswith("OK"):
-            raise RuntimeError("can't insert return breakpoint")
 
     @staticmethod
     def _field(g, n):
@@ -686,10 +718,10 @@ def scenario_extra(name):
 
 def run(flow, package, work, settle=2.0, timeout=90, extra=None, keys="",
         style="default", machine_extra="", inject=False, master=None, fs="exfat",
-        icount=None, expect_workers=None, card_throttle=None):
+        icount=None, expect_workers=None, card_throttle=None, loader=None, probe=None):
     if QEMU is None:
         raise SystemExit("FENESTRA_QEMU is required")
-    eg, store = ensure_installed(work)
+    eg, store = ensure_installed(work, loader)
     card = work / "card.raw"
     tree = package_tree(package, extra)
     if fs == "exfat":
@@ -709,7 +741,9 @@ def run(flow, package, work, settle=2.0, timeout=90, extra=None, keys="",
     reads = []
     orig_mem = flow.Qmp.mem
 
-    def logged_mem(self, addr, n):
+    def logged_mem(self, addr, n, **kwargs):
+        if kwargs.get("physical"):
+            return orig_mem(self, addr, n, **kwargs)
         words = orig_mem(self, addr, n)
         reads.append([hex(addr), n, len(words), [hex(x) for x in words]])
         return words
@@ -721,7 +755,8 @@ def run(flow, package, work, settle=2.0, timeout=90, extra=None, keys="",
             qemu=str(QEMU), bios=str(eg), store=str(store), card=str(card),
             sd_image=None, sd_card=False, fixtures=str(FIXTURES), nand=None,
             run_dir=str(run_dir), port=free_port(), timeout=timeout, settle=settle,
-            icount=icount, card_throttle=card_throttle, minimal=False, no_store_prop=False,
+            icount=icount, card_throttle=card_throttle, port_probe=probe,
+            minimal=False, no_store_prop=False,
             style=style, keys=keys, key_delay=4.0, machine_extra=machine_extra))
     finally:
         sys.stdout = saved_stdout
@@ -774,6 +809,16 @@ def run(flow, package, work, settle=2.0, timeout=90, extra=None, keys="",
     }
     out["workers_match"] = ((out["worker_count"] == expect_workers)
                             if expect_workers is not None else None)
+    if probe:
+        from port_v3 import check_bootrec
+        out["port_v3"] = ps
+        out["bootrec"] = text("FENESTRA/BOOTREC.TXT")
+        if out["bootrec"] is not None:
+            count = (ps.get("final") or ps.get("cold") or {}).get("modules", 0)
+            failures = check_bootrec(out["bootrec"], probe.cycles, count)
+            if failures:
+                ps.update({"pass": False, "bootrec_errors": failures})
+                ps.setdefault("error", "BOOTREC validation failed")
     if "card_error" in locals():
         out["card_error"] = card_error
     return out
@@ -783,7 +828,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pkg", required=True)
     ap.add_argument("--work", required=True)
-    ap.add_argument("--settle", type=float, default=2.0)
+    ap.add_argument("--loader", type=Path, help="loader for this private run (default: fixture loader)")
+    ap.add_argument("--port-v3", action="store_true", help="check the asynchronous Port and its workers")
+    ap.add_argument("--warm-cycles", type=int, default=0, choices=range(11),
+                    help="inject shutdown/wake pairs into the same retained RTOS")
+    ap.add_argument("--port-elf", type=Path, default=os.environ.get("FENESTRA_PORT_ELF"))
+    ap.add_argument("--shutdown-during-load", action="store_true")
+    ap.add_argument("--settle", type=float)
     ap.add_argument("--timeout", type=float, default=90)
     ap.add_argument("--keys", default="")
     ap.add_argument("--style", default="default", choices=["default", "accepted"])
@@ -810,24 +861,45 @@ def main():
         sys.exit("FENESTRA_FIXTURES is required")
     if QEMU is None:
         sys.exit("FENESTRA_QEMU is required")
+    if not a.timeout > 0:
+        ap.error("--timeout must be positive")
     package = Path(a.pkg).resolve()
     work = Path(a.work).resolve()
     work.mkdir(parents=True, exist_ok=True)
     if a.scenario and scenario_extra(a.scenario) is None:
         sys.exit("unknown scenario: " + a.scenario)
+    probe = None
+    if a.shutdown_during_load and (not a.warm_cycles or not a.expect_workers or a.expect_workers < 1):
+        ap.error("--shutdown-during-load requires --warm-cycles and a positive --expect-workers")
+    if a.port_v3 or a.warm_cycles:
+        from port_v3 import PortProbe
+        if a.inject_app_ready:
+            ap.error("Port v3 waits for APP_READY from the loader")
+        try:
+            probe = PortProbe(package, a.expect_workers, a.warm_cycles, a.port_elf, a.shutdown_during_load)
+        except (OSError, ValueError, KeyError) as exc:
+            ap.error(str(exc))
+    if a.settle is None:
+        a.settle = 10.0 if probe else 2.0  # v3 defers BOOTREC until after worker INIT
     summary = run(load_flow(), package, work, a.settle, a.timeout, keys=a.keys,
                   style=a.style, machine_extra=a.machine_extra,
                   extra=scenario_extra(a.scenario) if a.scenario else None,
                   inject=a.inject_app_ready, master=a.master, fs=a.fs,
-                  icount=a.icount, expect_workers=a.expect_workers,
+                  icount=a.icount, expect_workers=a.expect_workers, loader=a.loader, probe=probe,
                   card_throttle=tuple(int(x) for x in a.card_throttle.split(",")) if a.card_throttle else None)
-    summary["scenario"] = a.scenario or "cold"
+    summary["scenario"] = a.scenario or ("warm" if a.warm_cycles else "cold")
     (work / "coldboot.json").write_text(json.dumps(summary, indent=1))
     print(json.dumps(summary, indent=1))
-    ok = (summary["phase"] == 4 and summary["result"] == 0
+    recovered = (a.shutdown_during_load and summary["port_v3"].get("pass")
+                 and (summary["stage"], summary["result"]) == (9, 13))
+    ok = (summary["phase"] == 4 and (summary["result"] == 0 or recovered)
           and summary["exceptions"] == 0 and not summary["fault29"])
+    if ok and summary["worker_count"] is not None and summary["worker_count"] > 64:
+        sys.exit("invalid worker count, use --port-v3 for FNP1 v3 packages")
     if ok and a.expect_workers is not None:
         ok = summary["worker_count"] == a.expect_workers
+    if probe:
+        ok = ok and summary["port_v3"].get("pass") and "card_error" not in summary
     sys.exit(0 if ok else 1)
 
 
