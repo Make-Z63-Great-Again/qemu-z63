@@ -17,8 +17,8 @@ jobs:
           python-version: '3.12'
       - name: Compile Python tools
         run: python -B -m py_compile tools/qemu-coldboot.py z63-tools/fenestra_flow.py
-      - name: Check Port lifecycle without firmware
-        run: python -B -m unittest discover -s tools -p test_port_v3.py
+      - name: Check boot tools without firmware
+        run: python -B -m unittest discover -s tools
       - name: Check patch whitespace
         run: git diff --check origin/main...HEAD
       - name: Check public export paths

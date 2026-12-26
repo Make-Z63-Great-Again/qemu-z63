@@ -38,7 +38,6 @@ import warnings
 from pathlib import Path
 
 warnings.filterwarnings("ignore")
-from pyfatfs.PyFatFS import PyFatFS  # installed; read-only, to read back guest writes
 
 ROOT = Path(__file__).resolve().parents[1]
 FLOW = Path(os.environ.get("FENESTRA_FLOW", ROOT / "z63-tools" / "fenestra_flow.py"))
@@ -63,6 +62,7 @@ def load_flow():
 
 def fat32_files(image_path, part_lba=PART_LBA):
     """{dir/name: bytes} of everything on a FAT virtual card, via pyfatfs."""
+    from pyfatfs.PyFatFS import PyFatFS
     fs = PyFatFS(str(image_path), offset=part_lba * 512, read_only=True)
     out = {}
     try:

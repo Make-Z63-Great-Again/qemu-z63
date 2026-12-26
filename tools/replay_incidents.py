@@ -399,6 +399,15 @@ def num(text, key):
     return int(m.group(1)) if m else None
 
 
+def boot_timeouts(bootrec):
+    # Some records report timed_out=0 even when a worker returned FX_TIMEOUT.
+    rows = [line for line in (bootrec or "").splitlines()
+            if re.match(r"\S+\.wlm\s", line, re.I) and num(line, "rc") == 7]
+    total = num(bootrec, "timed_out")
+    passed = total == 0 if total is not None else None
+    return {"timeout_rows": rows, "pass": False if rows else passed}
+
+
 def diag_fields(text):
     """The camera-side fields DIAG.TXT reports for the clicked features."""
     out = {}
@@ -511,8 +520,7 @@ def main():
     checks["c2_card_speed"] = {
         # The camera incident was a 10 s plugin timeout (BOOTREC timed_out);
         # other failures are C5/C6's business, not the card's.
-        "pass": (num(bootrec, "timed_out") == 0)
-        if bootrec is not None and num(bootrec, "timed_out") is not None else None,
+        **boot_timeouts(bootrec),
         "bootrec": {k: num(bootrec, k) for k in ("entered", "failed", "timed_out", "ar_src")},
         "supported": False,
         "why": ("QEMU serves each .wlm as 1-2 merged NVMe I/O; the camera pays "
