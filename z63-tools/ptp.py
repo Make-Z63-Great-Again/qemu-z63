@@ -9,9 +9,10 @@
     ptp.py <server> raw <opcode> [p...]  one operation, its response
 
 <server> is what usbip= was given: a unix socket path, unix:<path>, or
-host:port. The first GetDeviceInfo or OpenSession command can wait up to
-180 s for a cold guest to arm bulk OUT. Other replies use 30 s. Setting
-$PTP_TIMEOUT overrides both limits. A cold boot needs a virtual NAND
+host:port. USB enumeration and the first GetDeviceInfo or OpenSession
+bulk OUT share a 180 s startup window. Other replies use 30 s. Setting
+$PTP_TIMEOUT skips enumeration polling and sets the I/O timeout.
+A cold boot needs a virtual NAND
 provisioned with the matching Linux image even if USB already enumerates.
 This client speaks the same USB/IP
 protocol as Linux vhci-hcd. It handles descriptors, SET_CONFIGURATION and
@@ -25,7 +26,6 @@ the object list until the new image is in it. On this machine a release only com
 d6 Shutter type = Electronic shutter, which does not persist across boots.
 """
 import os
-import select
 import socket
 import struct
 import sys
@@ -63,9 +63,13 @@ class UsbIp:
         else:
             host, port = where.rsplit(":", 1)
             self.s = socket.create_connection((host, int(port)))
-        self.s.settimeout(float(os.environ.get("PTP_TIMEOUT", "30")))
-        self.seq = 0
-        self.import_device()
+        try:
+            self.s.settimeout(float(os.environ.get("PTP_TIMEOUT", "30")))
+            self.seq = 0
+            self.import_device()
+        except BaseException:
+            self.s.close()
+            raise
 
     def recvn(self, n, deadline=None):
         timeout = self.s.gettimeout()
@@ -87,12 +91,33 @@ class UsbIp:
         return bytes(buf)
 
     def import_device(self):
+        self.boot_deadline = None
+        end = None
+        if "PTP_TIMEOUT" not in os.environ:
+            self.boot_deadline = time.monotonic() + 180
+            # A QEMU listener can be up before the camera has enumerated.
+            while True:
+                now = time.monotonic()
+                if now >= self.boot_deadline:
+                    raise TimeoutError("no camera enumerated on USB/IP")
+                end = min(self.boot_deadline, now + self.s.gettimeout())
+                self.s.sendall(struct.pack(">HHI", USBIP_VERSION, 0x8005, 0))
+                ver, op, status, count = struct.unpack(">HHII", self.recvn(12, end))
+                if (ver, op, status) != (USBIP_VERSION, 5, 0) or count > 1:
+                    raise IOError("invalid QEMU USB/IP device list")
+                if count:
+                    dev = self.recvn(312, end)
+                    if dev[256:288].rstrip(b"\0") != BUSID:
+                        raise IOError("unexpected USB/IP bus id")
+                    self.recvn(4 * dev[311], end)
+                    break
+                time.sleep(min(0.25, max(0, self.boot_deadline - time.monotonic())))
         self.s.sendall(struct.pack(">HHI", USBIP_VERSION, 0x8003, 0) +
                        BUSID.ljust(32, b"\0"))
-        ver, code, status = struct.unpack(">HHI", self.recvn(8))
-        if status:
+        ver, code, status = struct.unpack(">HHI", self.recvn(8, end))
+        if (ver, code, status) != (USBIP_VERSION, 3, 0):
             raise IOError("import refused -- is the camera on the bus?")
-        dev = self.recvn(312)
+        dev = self.recvn(312, end)
         self.vid, self.pid = struct.unpack(">HH", dev[300:304])
 
     def submit(self, ep, direction, length=0, setup=b"\0" * 8, data=b"", *, boot=False, deadline=None):
@@ -101,11 +126,20 @@ class UsbIp:
         hdr = struct.pack(">IIIII", 1, self.seq, 0x00010002, direction, ep)
         amount = length if direction else len(data)
         hdr += struct.pack(">IiiiI", 0, amount, 0, 0, 0) + setup
+        if self.boot_deadline is not None and (boot or ep == 0):
+            now = time.monotonic()
+            deadline = self.boot_deadline if boot else min(self.boot_deadline, now + self.s.gettimeout())
+            if now >= deadline:
+                raise TimeoutError("USB/IP startup deadline expired before the first command")
+        if ep:
+            self.boot_deadline = None
         self.s.sendall(hdr + (data if not direction else b""))
-        # Enumeration can precede the guest's first bulk OUT request by minutes.
-        if boot and not select.select([self.s], [], [], 180)[0]:
-            raise TimeoutError("PTP startup timed out waiting for bulk OUT. Check the guest Linux image.")
-        r = self.recvn(48, deadline)
+        try:
+            r = self.recvn(48, deadline)
+        except TimeoutError as exc:
+            if boot:
+                raise TimeoutError("PTP startup timed out waiting for bulk OUT. Check the guest Linux image.") from exc
+            raise
         cmd, seq = struct.unpack_from(">II", r)
         status, actual = struct.unpack_from(">ii", r, 20)
         if cmd != 3 or seq != self.seq or not 0 <= actual <= amount:
@@ -189,7 +223,7 @@ class Ptp:
                           self.tid) + b"".join(struct.pack("<I", p)
                                                for p in params)
         boot = (self.tid == 1 and op in (OP_GET_DEVICE_INFO, OP_OPEN_SESSION)
-                and data is None and "PTP_TIMEOUT" not in os.environ)
+                and data is None and self.u.boot_deadline is not None)
         self.u.bulk_out(self.ep_out, cmd, boot=boot)
         if data is not None:
             self.u.bulk_out(self.ep_out, struct.pack(
