@@ -1,5 +1,5 @@
 diff --git a/hw/arm/nikon-z63.c b/hw/arm/nikon-z63.c
-index 18d1157..1f1792a 100644
+index 18d1157..4dfdb54 100644
 --- a/hw/arm/nikon-z63.c
 +++ b/hw/arm/nikon-z63.c
 @@ -35,6 +35,7 @@
@@ -10,15 +10,16 @@ index 18d1157..1f1792a 100644
  #include "target/arm/arm-powerctl.h"
  #include "hw/boards.h"
  #include "hw/arm/machines-qom.h"
-@@ -819,6 +820,7 @@ typedef struct NikonZ63State {
+@@ -819,6 +820,8 @@ typedef struct NikonZ63State {
      char *loader_file;           /* 0x40000000-0x40160000, the loader */
      char *sapp_file;             /* ZFlashCore SAPP payload at 0x840200000 */
      MemoryRegion sapp_scratch;   /* 0x800000000 NVMe/PRP scratch view */
 +    BlockBackend *sapp_card;
++    uint8_t *sapp_eg;
      MemoryRegion sapp_nvme;      /* 0x600010000 doorbell/INT stub */
      MemoryRegion sapp_pcie;      /* 0x1a800000 root-status stub */
      char *nand_file;             /* the NAND chip; erased without it */
-@@ -871,6 +873,9 @@ typedef struct NikonZ63State {
+@@ -871,6 +874,9 @@ typedef struct NikonZ63State {
      bool usb_cable, usb_cable_set; /* -machine usb-cable=, the VBUS pin */
      bool sd_card, sd_card_set; /* -machine sd-card=, the SD detect line */
      bool sdh40_uhs2;             /* UHS-II SDH40 command path instead of fallback */
@@ -28,7 +29,7 @@ index 18d1157..1f1792a 100644
      bool body_resume;            /* body MCU power/resume state, below */
      bool lens_on;                /* -machine lens=, nikon-z63-lens.h */
      char *lens_replies;          /* -machine lens-replies= */
-@@ -1942,6 +1947,71 @@ static uint64_t z63_sapp_nvme_read(void *opaque, hwaddr offset, unsigned size)
+@@ -1942,6 +1948,71 @@ static uint64_t z63_sapp_nvme_read(void *opaque, hwaddr offset, unsigned size)
      return 0;
  }
 
@@ -100,7 +101,7 @@ index 18d1157..1f1792a 100644
  static void z63_sapp_nvme_write(void *opaque, hwaddr offset, uint64_t value,
                                  unsigned size)
  {
-@@ -1965,9 +2035,15 @@ static void z63_sapp_nvme_write(void *opaque, hwaddr offset, uint64_t value,
+@@ -1965,9 +2036,15 @@ static void z63_sapp_nvme_write(void *opaque, hwaddr offset, uint64_t value,
      uint8_t *cqe = scr + cq + 16u * head;
      uint16_t old_phase = qst[4 + q] & 1u;
 
@@ -117,7 +118,19 @@ index 18d1157..1f1792a 100644
  }
 
  static const MemoryRegionOps z63_sapp_nvme_ops = {
-@@ -4135,11 +4211,62 @@ static void z63_li_wait_tick(void *opaque)
+@@ -4094,6 +4171,11 @@ static void z63_release_cpu3_from_mailbox(NikonZ63State *s)
+ static void z63_image_window_write(void *opaque, hwaddr addr, uint64_t value,
+                                    unsigned size)
+ {
++    NikonZ63State *s = opaque;
++
++    if (s->sapp_eg && z63_nor_window_write(&s->nor, addr, value, size)) {
++        return;
++    }
+     z63_stop_write("IMAGE-WINDOW (NOR is read-only)",
+                    Z63_IMAGE_WINDOW_BASE + addr, size, value);
+ }
+@@ -4135,11 +4217,62 @@ static void z63_li_wait_tick(void *opaque)
      z63_cpu3_handoff(s, machine->smp.cpus);
  }
 
@@ -180,7 +193,7 @@ index 18d1157..1f1792a 100644
      if (!(s->li_ready && s->cpu3_entry != 0 && machine->smp.cpus > 3)) {
          return;
      }
-@@ -4796,7 +4923,13 @@ static void z63_init(MachineState *machine)
+@@ -4796,7 +4929,13 @@ static void z63_init(MachineState *machine)
          qst[5] = 1;
          qst[8] = 0x1000;
          uint8_t *scr = memory_region_get_ram_ptr(&s->sapp_scratch);
@@ -195,7 +208,24 @@ index 18d1157..1f1792a 100644
          *(uint32_t *)(scr + 0x1da00 + 0x80) = 9u << 16;
          error_report("Z63_SAPP: loaded %zu bytes at 0x%llx, direct C entry "
                       "rvbar=0x%llx (EG/Linux not started)",
-@@ -6804,6 +6937,8 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
+@@ -5522,6 +5661,16 @@ static void z63_init(MachineState *machine)
+                      "not measured -- override with -machine soc-revision=N)",
+                      (uint64_t)Z63_TOP_BASE, s->soc_revision, s->soc_chip_id);
+
++        /* Direct-entry lab only. Never bind the EG backing to a host fd. */
++        if (s->sapp_card && s->sapp_file && !s->snor_user_save) {
++            const uint32_t off = Z63_IMAGE_LOAD_BASE - Z63_IMAGE_WINDOW_BASE;
++
++            s->sapp_eg = ram + off;
++            s->nor.media = &s->sapp_eg;
++            s->nor.media_offset = off;
++            s->nor.media_size = MIN(len, Z63_SNOR_USER_BASE - Z63_IMAGE_LOAD_BASE);
++            error_report("Z63_SAPP: volatile virtual EG, %u bytes", s->nor.media_size);
++        }
+         memcpy(ram + (Z63_IMAGE_LOAD_BASE - Z63_IMAGE_WINDOW_BASE), buf, len);
+         error_report("Z63: loaded %zu bytes at 0x%08" PRIx64
+                      ", entry rvbar=0x%08" PRIx64,
+@@ -6804,6 +6953,8 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
          "A USB cable with VBUS in the camera's USB-C port (GPIO port 14 "
          "bit 10): on or off; settable at run time with qom-set. On by "
          "default when usbip= is given.");

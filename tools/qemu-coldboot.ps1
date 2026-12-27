@@ -34,6 +34,7 @@ param(
     [ValidateRange(0,10)][int]$ResetCycles = 0,
     [switch]$MTTCG,
     [switch]$AuditStacks,
+    [string]$SappMedia,
     [double]$Watchdog,
     [switch]$Populated,
     [ValidateSet('trace', 'delay')][string]$IoProfile,
@@ -45,7 +46,7 @@ $Python = if ($env:FENESTRA_PYTHON) { $env:FENESTRA_PYTHON } else { (Get-Command
 if (-not $Python) { throw "python not found, set FENESTRA_PYTHON" }
 $LockPath = if ($env:FENESTRA_QEMU_LOCK) { $env:FENESTRA_QEMU_LOCK } else { Join-Path $env:TEMP 'qemu-z63.lock' }
 
-foreach ($path in @($Pkg, $Work, $Loader, $PortElf)) {
+foreach ($path in @($Pkg, $Work, $Loader, $PortElf, $SappMedia)) {
     if ($path -and [IO.Path]::GetFullPath($path) -match '^(?:[Ee]:|\\)') { throw "Refusing path $path" }
 }
 $PkgFull = [IO.Path]::GetFullPath($Pkg)
@@ -80,6 +81,7 @@ try {
         '--work', $WorkFull, '--timeout', [string]$TimeoutSec, '--fs', $Fs)
     if ($ResetCycles) { $pyArgs += @('--reset-cycles', [string]$ResetCycles) }
     if ($MTTCG) { $pyArgs += '--mttcg' }
+    if ($SappMedia) { $pyArgs += @('--sapp-media', [IO.Path]::GetFullPath($SappMedia)) }
     if ($AuditStacks) { $pyArgs += '--audit-stacks' }
     if ($Watchdog) { $pyArgs += @('--watchdog', [string]$Watchdog) }
     if ($Populated) { $pyArgs += '--populated' }

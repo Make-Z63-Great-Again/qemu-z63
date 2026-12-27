@@ -53,10 +53,15 @@ class ParityTests(unittest.TestCase):
             p.system_cycles(q, 1, 0, 1, rows)
         self.assertFalse(rows[0]["pass"])
 
-    def test_sapp_requires_real_read(self):
+    @staticmethod
+    def sapp():
         spec = importlib.util.spec_from_file_location("sapp_probe", qc.ROOT / "z63-tools/sapp_probe.py")
         probe = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(probe)
+        return probe
+
+    def test_sapp_requires_real_read(self):
+        probe = self.sapp()
         ready = [{"mount": 2, "boot_mount": 2, "card": 4}]
         read = "Z63_SAPP_IO q=1 op=2 lba=0 nlb=1 status=0"
         with patch("builtins.print"):
@@ -118,3 +123,38 @@ class ParityTests(unittest.TestCase):
         for args in (["--mttcg"], ["--watchdog", "2"], ["--io-budget", "1,-2"], ["--populated"]):
             with self.assertRaises(SystemExit), patch("sys.stderr"):
                 qc.parse_io(ap, ap.parse_args(args))
+
+    def test_sap_reply(self):
+        import struct
+        import zlib
+        probe = self.sapp()
+        nonce = b"01234567"
+        payload = bytes(4) + nonce + bytes(12)
+        head = struct.pack("<BBBBHHI", 1, 241, 128, 0, 1, len(payload), zlib.crc32(payload))
+        frame = head + struct.pack("<I", zlib.crc32(head)) + payload
+        usb = Mock()
+        usb.bulk_in.side_effect = [frame[:10], frame[10:18], frame[18:]]
+        self.assertEqual(probe.sap_reply(usb, 1, 1, nonce), (0, payload))
+        for broken in (bytes(16), frame[:-1] + bytes([1]), frame[1:]):
+            usb.bulk_in.side_effect = [broken]
+            with self.assertRaises(ValueError):
+                probe.sap_reply(usb, 1, 1, nonce)
+        usb.bulk_in.side_effect = [frame]
+        with self.assertRaises(ValueError):
+            probe.sap_reply(usb, 1, 1, bytes(8))
+
+    def test_sapp_identity_and_revert(self):
+        probe = self.sapp()
+        probe.ensure_identity([{"fw": "Ver.02.01.i0"}])
+        for wbs in ([], [{"fw": "Ver.02.02.i0"}], [{}, {}]):
+            with self.assertRaises(ValueError):
+                probe.ensure_identity(wbs)
+        with tempfile.TemporaryDirectory() as tmp, patch("builtins.print"):
+            d = Path(tmp)
+            for name, value in (("private.rom", b"a"), ("after.rom", b"b"), ("base", b"b"),
+                                ("nand.img", b"SAPHIST2"), ("before", b"")):
+                (d / name).write_bytes(value)
+            self.assertEqual(probe.check_changes(d, d / "before", None), 0)
+            self.assertEqual(probe.check_changes(d, d / "before", d / "base"), 0)
+            self.assertEqual(probe.check_changes(d, d / "before", d / "private.rom"), 1)
+            self.assertEqual(probe.check_changes(d, d / "nand.img", None), 1)

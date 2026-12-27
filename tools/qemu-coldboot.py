@@ -766,10 +766,15 @@ def io_report(log, loadtime, budget):
 def run(flow, package, work, settle=2.0, timeout=90, extra=None, keys="",
         style="default", machine_extra="", inject=False, master=None, fs="exfat",
         icount=None, expect_workers=None, card_throttle=None, loader=None, probe=None,
-        populated=False, io_profile=None, io_budget=None, mttcg=False, watchdog=None):
+        populated=False, io_profile=None, io_budget=None, mttcg=False, watchdog=None, sapp_media=None):
     if QEMU is None:
         raise SystemExit("FENESTRA_QEMU is required")
-    eg, store = ensure_installed(work, loader)
+    if sapp_media:
+        eg, store = sapp_media / "after.rom", None
+        if not eg.is_file() or not (sapp_media / "nand.img").is_file():
+            raise ValueError("incomplete SAPP media")
+    else:
+        eg, store = ensure_installed(work, loader)
     card = work / "card.raw"
     tree = package_tree(package, extra)
     if fs == "exfat":
@@ -783,7 +788,8 @@ def run(flow, package, work, settle=2.0, timeout=90, extra=None, keys="",
         shutil.rmtree(run_dir)
     run_dir.mkdir(parents=True)
     for name in ("snor.bin", "nand.img"):
-        shutil.copyfile(FIXTURES / name, run_dir / name)
+        source = sapp_media if sapp_media and (sapp_media / name).is_file() else FIXTURES
+        shutil.copyfile(source / name, run_dir / name)
     hook = install_app_ready_hook(flow, work, master, settle) if inject else None
     # Record every guest-memory read so a missing port_state can be explained.
     reads = []
@@ -804,7 +810,7 @@ def run(flow, package, work, settle=2.0, timeout=90, extra=None, keys="",
             sd_image=None, sd_card=False, fixtures=str(FIXTURES), nand=None,
             run_dir=str(run_dir), port=free_port(), timeout=timeout, settle=settle,
             mttcg=mttcg, watchdog=watchdog, icount=icount, card_throttle=card_throttle, port_probe=probe, io_profile=io_profile,
-            minimal=False, no_store_prop=False,
+            minimal=False, no_store_prop=bool(sapp_media),
             style=style, keys=keys, key_delay=4.0, machine_extra=machine_extra))
     finally:
         sys.stdout = saved_stdout
@@ -908,6 +914,7 @@ def main():
     ap.add_argument("--card-throttle", default=None,
                     help="iops-read,iops-write,bps-read,bps-write served to the virtual card "
                          "(real-card speed from LOADTIME.TXT); omit for an instant card")
+    ap.add_argument("--sapp-media", type=Path)
     ap.add_argument("--audit-stacks", action="store_true")
     add_io_options(ap)
     a = ap.parse_args()
@@ -930,6 +937,8 @@ def main():
         if a.warm_cycles or a.io_profile or not a.expect_workers or a.expect_workers < 1:
             ap.error("system reset requires --expect-workers and a separate run from warm or I/O probes")
         a.machine_extra = ",".join(filter(None, (a.machine_extra, "reset-domains=on")))
+    if a.sapp_media and (a.loader or a.machine_extra or a.inject_app_ready):
+        ap.error("SAPP media requires a direct boot without overrides")
     if a.audit_stacks and (a.warm_cycles or a.reset_cycles):
         ap.error("--audit-stacks is a single cold boot check")
     if a.port_v3 or a.warm_cycles or a.reset_cycles or a.audit_stacks:
@@ -948,7 +957,7 @@ def main():
                   style=a.style, machine_extra=a.machine_extra,
                   extra=scenario_extra(a.scenario) if a.scenario else None,
                   inject=a.inject_app_ready, master=a.master, fs=a.fs,
-                  mttcg=a.mttcg, watchdog=a.watchdog, populated=a.populated, io_profile=a.io_profile, io_budget=a.io_budget,
+                  sapp_media=a.sapp_media, mttcg=a.mttcg, watchdog=a.watchdog, populated=a.populated, io_profile=a.io_profile, io_budget=a.io_budget,
                   icount=a.icount, expect_workers=a.expect_workers, loader=a.loader, probe=probe,
                   card_throttle=tuple(int(x) for x in a.card_throttle.split(",")) if a.card_throttle else None)
     summary["scenario"] = a.scenario or ("warm" if a.warm_cycles else "cold")

@@ -125,21 +125,55 @@ write-to-fetch pair cannot pass. Stores are tracked at their starting line.
 This audit has synthetic host tests only. Aliases, cross-line writes and
 inter-core ordering require additional instrumentation.
 
-## Q4. Direct-entry SAPP media probe
+## Q4. Real SAPP with private NOR and NAND
+
+Use a fresh private run directory and the matching C2.01 input copies. Supply
+the same loader used for the firmware boot test. The input EG stays read-only.
+The probe uses the existing USB/IP client on loopback. It copies the card,
+NAND, EG and user NOR into a unique directory before launching QEMU. It
+requires the shared lock, successful NVMe reads, both NAND mounts READY
+and card state 4. The guest uses the direct C entry and skips PCIe assembly
+initialization. The queue accepts 512-byte sectors, page-aligned PRPs and at
+most one list page. Card write and flush support has no guest write test.
 
 ```powershell
 python -B -c "import sys,pathlib; sys.path.insert(0,'z63-tools'); import fenestra_flow as f; f.build_mbr_exfat({'loader.zplugin':pathlib.Path(sys.argv[1]).read_bytes()},pathlib.Path(sys.argv[2]))" $loader "$runs/sapp.raw"
-python -B z63-tools/sapp_probe.py --sapp $payload --nand $nandCopy --card "$runs/sapp.raw" --run-dir "$runs/sapp" --seconds 6 --port 4698
+$probe = @('-B','z63-tools/sapp_probe.py','--sapp',$payload,'--snor',$userCopy,'--card',"$runs/sapp.raw",'--seconds','4','--verify-plugin','loader.zplugin','--lock-timeout','480')
+python @probe --nand $nandCopy --bios $egCopy --run-dir "$runs/install" --virtual-action install
+if ($LASTEXITCODE) { throw 'SAPP install failed' }
+$media = (Get-Item "$runs/install/media-*").FullName
+& ./tools/qemu-coldboot.ps1 -SappMedia $media -Work "$runs/fw" -Pkg $r8 -Icount 0 -PortV3 -ExpectWorkers 7 -SettleSec 6 -Keep
+python @probe --nand "$runs/fw/run/nand.img" --bios "$media/after.rom" --run-dir "$runs/revert" --virtual-action revert --original $egCopy
+python @probe --nand $nandCopy --bios $wrongVersionCopy --run-dir "$runs/identity" --check-plugin
 ```
 
-The probe takes the shared lock and copies media before launch. It checks
-NAND boot/current READY, card state 4, a successful read and no failed
-commands. The direct-entry queue now uses the private `sappcard` raw backend
-for read, write and flush, with 512-byte sectors, page-aligned PRPs and at
-most one list page. PCIe assembly initialization is still skipped.
+The virtual action reads the C2.01 whiteboard before sending any mutation.
+For this SAPP configuration the NOR controller is limited to a volatile EG
+window. It has no host file descriptor for EG. QMP snapshots that window
+into the private directory after command completion. A new firmware process
+uses the snapshot and a copy of the physical NAND model, omitting the host
+installer and `plugin-store`. `-Keep` retains the firmware NAND for the
+second SAPP process. The history marker count is a raw byte search including
+old pages. The history command, remount and exact EG comparison provide
+separate checks. None of these files are for use on physical hardware.
 
-QEMU returned `Z63_SAPP_IO q=1 op=2 lba=0 nlb=1 status=0` and successful
-reads at LBAs 63, 511 and 127. `SAPP reads=4 writes=0` establishes filesystem
-probing only. The payload enumerated USB and awaited a client command. No
-plugin payload read, card write, NOR-EG or NAND SAPHIST2 update, firmware
-restart, rollback or identity rejection was demonstrated.
+Loader 0.1.6 reported `SAPP CARD_HASH bytes=32408 match=True` and
+`SAPP virtual install completion=True`. There were 15 reads and no card
+writes. Firmware boot without a synthetic store reported
+`phase=4 stage=8 result=0 ready=16.56s worker_count=7` and `Port v3 pass=True`.
+A second SAPP process mounted both stores READY, completed history and revert,
+and reported `SAPP EG_changed=True NAND_changed=True SAPHIST2=18 restored=True`.
+This tests execution after restart. It does not independently prove which
+NAND records firmware validated.
+
+The older fixture reported `SAPP CARD_HASH bytes=28240 match=True` and
+`SAPP PATCH_CHECK pass=True`. QEMU recorded `Z63_NAND: first PROGRAM (row 0x280)`
+and four EG erases with 1024 page programs. NAND history markers increased
+from 0 to 10. Its firmware boot reached phase 4 but lacked retained APP_READY
+and failed the v3 worker check. A fresh SAPP mounted the firmware NAND and
+restored all original EG bytes. The raw NAND retained 18 history markers.
+
+For the identity control, only version strings in a private EG copy were
+changed to C2.02. SAPP itself still returned successful PATCH_CHECK. The
+probe checks the whiteboard separately and rejects this mismatch. This is
+a host guard. It does not establish a rejection by the guest installer.
