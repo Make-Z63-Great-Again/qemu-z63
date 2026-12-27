@@ -1,0 +1,206 @@
+diff --git a/hw/arm/nikon-z63.c b/hw/arm/nikon-z63.c
+index 18d1157..1f1792a 100644
+--- a/hw/arm/nikon-z63.c
++++ b/hw/arm/nikon-z63.c
+@@ -35,6 +35,7 @@
+ #include "qemu/error-report.h"
+ #include "system/reset.h"
+ #include "system/runstate.h"
++#include "system/block-backend.h"
+ #include "target/arm/arm-powerctl.h"
+ #include "hw/boards.h"
+ #include "hw/arm/machines-qom.h"
+@@ -819,6 +820,7 @@ typedef struct NikonZ63State {
+     char *loader_file;           /* 0x40000000-0x40160000, the loader */
+     char *sapp_file;             /* ZFlashCore SAPP payload at 0x840200000 */
+     MemoryRegion sapp_scratch;   /* 0x800000000 NVMe/PRP scratch view */
++    BlockBackend *sapp_card;
+     MemoryRegion sapp_nvme;      /* 0x600010000 doorbell/INT stub */
+     MemoryRegion sapp_pcie;      /* 0x1a800000 root-status stub */
+     char *nand_file;             /* the NAND chip; erased without it */
+@@ -871,6 +873,9 @@ typedef struct NikonZ63State {
+     bool usb_cable, usb_cable_set; /* -machine usb-cable=, the VBUS pin */
+     bool sd_card, sd_card_set; /* -machine sd-card=, the SD detect line */
+     bool sdh40_uhs2;             /* UHS-II SDH40 command path instead of fallback */
++    bool reset_domains;
++    unsigned reset_epoch;
++    uint8_t *boot_sram;
+     bool body_resume;            /* body MCU power/resume state, below */
+     bool lens_on;                /* -machine lens=, nikon-z63-lens.h */
+     char *lens_replies;          /* -machine lens-replies= */
+@@ -1942,6 +1947,71 @@ static uint64_t z63_sapp_nvme_read(void *opaque, hwaddr offset, unsigned size)
+     return 0;
+ }
+
++/* The direct-entry profile uses page-aligned PRPs and a single list page.
++ * Keep transfers inside the two SAPP RAM banks, never device MMIO. */
++static uint8_t *z63_sapp_page(NikonZ63State *s, uint64_t addr)
++{
++    if (addr & 4095) {
++        return NULL;
++    }
++    if (addr - 0x800000000ULL < 0x4000000) {
++        return (uint8_t *)memory_region_get_ram_ptr(&s->sapp_scratch) +
++               (addr - 0x800000000ULL);
++    }
++    if (addr - Z63_BUFFER_EXT_BASE < Z63_BUFFER_EXT_SIZE) {
++        return (uint8_t *)memory_region_get_ram_ptr(&s->buffer_ext) +
++               (addr - Z63_BUFFER_EXT_BASE);
++    }
++    return NULL;
++}
++
++static unsigned z63_sapp_io(NikonZ63State *s, const uint8_t *cmd)
++{
++    uint64_t lba = ldq_le_p(cmd + 40);
++    unsigned blocks = lduw_le_p(cmd + 48) + 1;
++    uint64_t second = ldq_le_p(cmd + 32);
++    unsigned n = DIV_ROUND_UP(blocks, 8);
++    uint8_t *list = n > 2 ? z63_sapp_page(s, second) : NULL;
++    uint8_t *pages[513];
++    int64_t size;
++    unsigned op = cmd[0];
++
++    if (!s->sapp_card || ldl_le_p(cmd + 4) != 1) {
++        return 11;
++    }
++    if (!op) {
++        return blk_flush(s->sapp_card) < 0 ? 4 : 0;
++    }
++    if (op != 1 && op != 2) {
++        return 1;
++    }
++    size = blk_getlength(s->sapp_card);
++    if (size < blocks * 512 || lba > size / 512 - blocks) {
++        return 0x80;
++    }
++    if (n > ARRAY_SIZE(pages) || (n > 2 && !list)) {
++        return 2;
++    }
++    for (unsigned i = 0; i < n; i++) {
++        uint64_t addr = !i ? ldq_le_p(cmd + 24) :
++                        list ? ldq_le_p(list + 8 * (i - 1)) : second;
++        pages[i] = z63_sapp_page(s, addr);
++        if (!pages[i]) {
++            return 2;
++        }
++    }
++    for (unsigned i = 0; i < n; i++) {
++        unsigned len = MIN(4096, blocks * 512 - i * 4096);
++        int64_t off = lba * 512 + i * 4096;
++        int rc = op == 2 ? blk_pread(s->sapp_card, off, len, pages[i], 0) :
++                           blk_pwrite(s->sapp_card, off, len, pages[i], 0);
++        if (rc < 0) {
++            return 4;
++        }
++    }
++    return 0;
++}
++
+ static void z63_sapp_nvme_write(void *opaque, hwaddr offset, uint64_t value,
+                                 unsigned size)
+ {
+@@ -1965,9 +2035,15 @@ static void z63_sapp_nvme_write(void *opaque, hwaddr offset, uint64_t value,
+     uint8_t *cqe = scr + cq + 16u * head;
+     uint16_t old_phase = qst[4 + q] & 1u;
+
++    unsigned status = q ? z63_sapp_io(s, scr + sq) : 1;
++    error_report("Z63_SAPP_IO q=%u op=%u lba=%" PRIu64 " nlb=%u status=%u",
++                 q, scr[sq], ldq_le_p(scr + sq + 40),
++                 lduw_le_p(scr + sq + 48) + 1, status);
++    memset(cqe, 0, 16);
++    stw_le_p(cqe + 8, value & 1);
+     *(uint16_t *)(cqe + 0xa) = (uint16_t)q;
+     *(uint16_t *)(cqe + 0xc) = (uint16_t)cid;
+-    *(uint16_t *)(cqe + 0xe) = old_phase ^ 1u;
++    stw_le_p(cqe + 0xe, (status << 1) | (old_phase ^ 1u));
+ }
+
+ static const MemoryRegionOps z63_sapp_nvme_ops = {
+@@ -4135,11 +4211,62 @@ static void z63_li_wait_tick(void *opaque)
+     z63_cpu3_handoff(s, machine->smp.cpus);
+ }
+
++static bool z63_get_domains(Object *obj, Error **errp)
++{
++    return NIKON_Z63(obj)->reset_domains;
++}
++
++static void z63_set_domains(Object *obj, bool value, Error **errp)
++{
++    NIKON_Z63(obj)->reset_domains = value;
++}
++
++static void z63_reset_domains(NikonZ63State *s)
++{
++    uint8_t *dram = memory_region_get_ram_ptr(&s->dram);
++    uint8_t *rom = memory_region_get_ram_ptr(&s->rom);
++    uint8_t *sram = memory_region_get_ram_ptr(&s->work_sram);
++
++    if (!s->boot_sram) {
++        s->boot_sram = g_memdup2(sram, Z63_WORK_SRAM_SIZE);
++        return;
++    }
++    /* The loader stages these windows only at machine creation. Retain
++     * the body flag and external buffer, drop the RTOS and its page tables. */
++    uint8_t flag = dram[Z63_LOADER_BOOT_FLAG - Z63_DRAM_BASE];
++    memset(dram, 0, Z63_DRAM_SIZE);
++    dram[Z63_LOADER_BOOT_FLAG - Z63_DRAM_BASE] = flag;
++    memcpy(sram, s->boot_sram, Z63_WORK_SRAM_SIZE);
++    memset(memory_region_get_ram_ptr(&s->mailbox), 0, Z63_MAILBOX_SIZE);
++    memset(s->gpio_config, 0, sizeof(s->gpio_config));
++    memset(s->gpio_poll_count, 0, sizeof(s->gpio_poll_count));
++    memset(s->reset_word, 0, sizeof(s->reset_word));
++    s->release_status = 0;
++    s->cpustat_last = 0;
++    if (s->image_in_dram) {
++        for (size_t i = 0; i < ARRAY_SIZE(z63_image_in_dram); i++) {
++            const Z63ImagePlacement *w = &z63_image_in_dram[i];
++            memcpy(dram + (w->pa - Z63_DRAM_BASE),
++                   rom + (w->va - Z63_IMAGE_WINDOW_BASE), w->len);
++        }
++    }
++    error_report("Z63_RESET epoch=%u retained=%u", ++s->reset_epoch, flag);
++}
++
+ static void z63_machine_reset(MachineState *machine, ResetType type)
+ {
+     NikonZ63State *s = NIKON_Z63(machine);
+
++    if (s->reset_domains) {
++        z63_reset_domains(s);
++    }
+     qemu_devices_reset(type);
++    if (s->reset_domains && s->reset_epoch) {
++        for (unsigned i = 0; i < machine->smp.cpus; i++) {
++            cpu_reset(CPU(s->cpu[i]));
++        }
++        error_report("Z63_RESET cpu0=0x%" PRIx64, s->cpu[0]->env.pc);
++    }
+     if (!(s->li_ready && s->cpu3_entry != 0 && machine->smp.cpus > 3)) {
+         return;
+     }
+@@ -4796,7 +4923,13 @@ static void z63_init(MachineState *machine)
+         qst[5] = 1;
+         qst[8] = 0x1000;
+         uint8_t *scr = memory_region_get_ram_ptr(&s->sapp_scratch);
+-        *(uint64_t *)(scr + 0x1da00) = 0x40000;
++        s->sapp_card = blk_by_name("sappcard");
++        int64_t size = s->sapp_card ? blk_getlength(s->sapp_card) : 0;
++        if (size < 0 || size % 512) {
++            error_report("Z63_SAPP: invalid virtual card length");
++            exit(1);
++        }
++        stq_le_p(scr + 0x1da00, size / 512);
+         *(uint32_t *)(scr + 0x1da00 + 0x80) = 9u << 16;
+         error_report("Z63_SAPP: loaded %zu bytes at 0x%llx, direct C entry "
+                      "rvbar=0x%llx (EG/Linux not started)",
+@@ -6804,6 +6937,8 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
+         "A USB cable with VBUS in the camera's USB-C port (GPIO port 14 "
+         "bit 10): on or off; settable at run time with qom-set. On by "
+         "default when usbip= is given.");
++    object_class_property_add_bool(oc, "reset-domains", z63_get_domains,
++                                   z63_set_domains);
+     object_class_property_add_bool(oc, "body-resume",
+                                    z63_prop_get_body_resume,
+                                    z63_prop_set_body_resume);

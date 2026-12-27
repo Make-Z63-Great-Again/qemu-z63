@@ -837,6 +837,9 @@ typedef struct NikonZ63State {
     Z63UsbHost *usbhost;       /* the host on its port, nikon-z63-usbhost.h */
     char *usbip;               /* -machine usbip=, the host's USB/IP server */
     bool usb_cable, usb_cable_set; /* -machine usb-cable=, the VBUS pin */
+    bool reset_domains;
+    unsigned reset_epoch;
+    uint8_t *boot_sram;
     bool body_resume;            /* body MCU power/resume state, below */
     bool lens_on;                /* -machine lens=, nikon-z63-lens.h */
     char *lens_replies;          /* -machine lens-replies= */
