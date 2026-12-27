@@ -29,8 +29,8 @@ def layout(image, boot):
     runtime = startup[2]
     size, magic, phase, activation, error, modules, workers = menu[2:9]
     # port_state.h also has unexported fields. Only use their relative offsets
-    # with the two layouts checked against the target's AArch64 offsetof values.
-    if (size not in (21160, 21216) or menu[3:9] != (64, 96, 92, 100, 21096, 20992)
+    # with the C2.01 layouts sharing this exact prefix.
+    if (size not in (21160, 21216, 21232, 21424) or menu[3:9] != (64, 96, 92, 100, 21096, 20992)
             or startup[2:9] != (21152, 208, 212, 216, 200, 204, 220)):
         raise ValueError("unsupported FxPortState layout")
     # Validate the Startup, StartupFiles and PTP entries of fx_core_sub_offsets.
@@ -55,7 +55,7 @@ def ram(qmp, addr, n):
     return words
 
 
-def workers(qmp, table, count):
+def workers(qmp, table, count, guards=None):
     if not 0 <= count <= 64:
         raise ValueError("invalid module count %d" % count)
     ptrs = ram(qmp, table, 2 * count) if count else []
@@ -71,11 +71,33 @@ def workers(qmp, table, count):
             raise ValueError("bad worker or repeated slot %d" % i)
         seen.add(addr)
         rows.append([phase, error])
+        if guards is not None and phase == ACTIVE:
+            # FXLO v1 session pointer at +64, then FxPortSessionBuffers.
+            data = ram(qmp, addr + 64 + 8 + 16, 4)
+            stack, size = pointer(data), data[3]
+            if (stack % 4096 or size % 4096 or not 4096 <= size <= 2 << 20
+                    or stack + size > 0xa40000000):
+                raise ValueError("invalid native stack in slot %d" % i)
+            # Read only. Keep the last guard line and first stack line private.
+            guards[i] = (addr, stack, size, ram(qmp, stack - 64, 32))
     return rows
+
+
+def check_guards(before, after):
+    if not before or before.keys() != after.keys():
+        raise RuntimeError("missing or changed native stack set")
+    for i, (addr, stack, size, words) in before.items():
+        if after[i][:3] != (addr, stack, size):
+            raise RuntimeError("native stack moved in slot %d" % i)
+        if after[i][3][:16] != words[:16]:
+            raise RuntimeError("native stack guard changed in slot %d" % i)
+        if after[i][3][16:] != words[16:]:
+            raise RuntimeError("native stack bottom changed in slot %d" % i)
 
 
 class PortProbe:
     gdb_port = None
+    audit_stacks = False
 
     def __init__(self, package, expected, cycles=0, elf=None, early=False):
         ports = list((package / "FENESTRA" / "PORTS").glob("P_*.BIN"))
@@ -84,6 +106,7 @@ class PortProbe:
         image = ports[0].read_bytes()
         boot = (package / "FENESTRA" / "BOOT.BIN").read_bytes()
         self.offsets = layout(image, boot)
+        self.image = image
         self.expected = expected
         self.cycles, self.early = cycles, early
         if cycles:
@@ -214,13 +237,59 @@ class PortProbe:
                 raise RuntimeError("timeout waiting for %s: %r" % (target, sample))
             time.sleep(0.005 if target == "loading" else 0.1)
         table = pointer(ram(qmp, sample["state"] + self.offsets["workers"], 2))
-        sample["workers"] = workers(qmp, table, sample["modules"])
+        guards = {} if self.audit_stacks else None
+        sample["workers"] = workers(qmp, table, sample["modules"], guards)
+        if self.audit_stacks:
+            self.guards = guards
         return sample
+
+    reset_cycles = 0
+
+    def system_cycles(self, qmp, timeout, settle, expected, rows):
+        for epoch in range(1, self.reset_cycles + 1):
+            row = {"epoch": epoch, "pass": False}
+            rows.append(row)
+            qmp.cmd("qom-set", path="/machine", property="mcu-keys", value="power=off")
+            deadline = time.monotonic() + min(5, timeout)
+            while time.monotonic() < deadline:
+                if not qmp.cmd("query-status")["running"]:
+                    break
+                time.sleep(0.1)
+            row["off_status"] = qmp.cmd("query-status")["status"]
+            qmp.cmd("stop")
+            qmp.cmd("qom-set", path="/machine", property="mcu-keys", value="power=on")
+            qmp.cmd("system_reset")
+            qmp.cmd("cont")
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                ctrl = qmp.mem(CTRL, 7)
+                if len(ctrl) == 7:
+                    row["phase"] = ctrl[0]
+                    if ctrl[0] in (0, 1, 3):
+                        row["fresh"] = True
+                    if ctrl[0] == 2 or (ctrl[0] == 4 and row.get("fresh")):
+                        break
+                time.sleep(0.1)
+            if row.get("phase") != 4 or not row.get("fresh"):
+                row["registers"] = [qmp.hmp("info registers -a")]
+                raise RuntimeError("reset did not reach a fresh phase 4")
+            time.sleep(settle)
+            sample = row["resumed"] = self.wait(qmp, timeout, 0, "ready")
+            check_ready(sample, expected)
+            if row["off_status"] != "shutdown":
+                raise RuntimeError("system reset recovered without confirmed guest shutdown")
+            row["pass"] = True
 
     def __call__(self, qmp, timeout, settle):
         report = {"pass": False, "cycles": [], "injected": bool(self.cycles)}
         try:
+            if self.audit_stacks:
+                if (self.cycles or self.reset_cycles or settle <= 0 or
+                        metadata(self.image, 0x46584c4f, 1, 3)[2] != 64):
+                    raise ValueError("stack audit needs a supported cold boot with positive settle")
             current = report["cold"] = self.wait(qmp, timeout, 0, "loading" if self.early else "ready")
+            if self.audit_stacks:
+                before = self.guards
             if not self.early:
                 report["worker_count"] = current["workers"].count([ACTIVE, 0])
                 if self.cycles:
@@ -243,13 +312,45 @@ class PortProbe:
             if settle:
                 time.sleep(settle)
                 current = report["final"] = self.wait(qmp, timeout, self.cycles, "ready")
+            if self.audit_stacks:
+                check_guards(before, self.guards)
+                report["native_stacks_checked"] = len(before)
             report["worker_count"] = current["workers"].count([ACTIVE, 0])
             report.update({k: current[k] for k in ("app_ready", "startup_phase", "startup_desired", "startup_abnormal")})
-            check_ready(current, expected)
+            if (self.offsets["size"] == 21424 and expected and not self.cycles
+                    and not self.reset_cycles and expected < current["modules"]):
+                report["gated"] = True
+                if any(w not in (None, [ACTIVE, 0]) for w in current["workers"]):
+                    raise RuntimeError("invalid gated worker")
+                check_ready(dict(current, modules=expected), expected)
+            else:
+                check_ready(current, expected)
+            if self.reset_cycles:
+                report["system_resets"] = []
+                self.system_cycles(qmp, timeout, settle, current["modules"], report["system_resets"])
             report["pass"] = True
         except Exception as exc:
             report["error"] = str(exc)
         return report
+
+
+def check_gated(text, sample, expected):
+    """Match every slot, including disabled trailing rows beyond the high-water mark."""
+    lines = (text or "").splitlines()
+    rows = [line for line in lines if line.startswith("#")]
+    live = sample["workers"]
+    if (len(lines) < 2 or " cold cycle=0 " not in lines[0] or not 0 < len(rows) <= 64
+            or not lines[1].startswith(f"count={len(rows)} ") or len(live) > len(rows)
+            or live.count([ACTIVE, 0]) != expected):
+        return ["inconsistent gated worker report"]
+    errors = []
+    for i, row in enumerate(rows):
+        worker = live[i] if i < len(live) else None
+        status = (r"load=0/ok worker=2 rc=0/ok rows=\d+ menu=0/ok" if worker else
+                  r"load=12/empty worker=0 rows=0 menu=0/ok")
+        if worker not in (None, [ACTIVE, 0]) or not re.fullmatch(rf"#{i+1} \S+ {status}", row):
+            errors.append(row)
+    return errors
 
 
 def check_bootrec(text, cycle, count):

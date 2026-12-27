@@ -716,9 +716,57 @@ def scenario_extra(name):
     return None
 
 
+def add_io_options(ap):
+    ap.add_argument("--mttcg", action="store_true")
+    ap.add_argument("--watchdog", type=float, help="boot progress timeout in host seconds")
+    ap.add_argument("--reset-cycles", type=int, choices=range(11), default=0)
+    ap.add_argument("--populated", action="store_true", help="fragmented exFAT DCIM layout")
+    ap.add_argument("--io-profile", choices=("trace", "delay"))
+    ap.add_argument("--io-budget", help="max read commands,read bytes[,estimated font open+seek ms]")
+
+
+def parse_io(ap, a):
+    if a.mttcg and a.icount is not None:
+        ap.error("--mttcg conflicts with --icount")
+    if a.watchdog is not None and not 0 < a.watchdog < a.timeout:
+        ap.error("--watchdog must be positive and below --timeout")
+    if a.populated and a.fs != "exfat":
+        ap.error("--populated requires exFAT")
+    if a.io_budget:
+        if not re.fullmatch(r"[0-9]+,[0-9]+(?:,[0-9]+)?", a.io_budget):
+            ap.error("--io-budget requires two or three nonnegative integers")
+        a.io_budget = list(map(int, a.io_budget.split(',')))
+        a.io_profile = a.io_profile or "trace"
+
+
+def io_report(log, loadtime, budget):
+    rows = re.findall(r"^NVME_IO seq=(\d+) op=([RW]) lba=\d+ bytes=(\d+) "
+                      r"seek=([01]) wait_us=(\d+) service_us=(\d+)\s*$", log, re.M)
+    reads = [int(row[2]) for row in rows if row[1] == "R"]
+    font = re.search(r"\bfont_opens=(\d+).*?\bopen_ms=(\d+) seek_ms=(\d+)", loadtime or "")
+    # FILESRV timing comes from camera reports, never infer opens from LBAs.
+    opens, observed = (int(font[1]), int(font[2]) + int(font[3])) if font else (None, None)
+    estimate = opens * 1124 if opens is not None else None
+    errors = []
+    if not reads or len(rows) != log.count("NVME_IO ") or any(
+            int(row[0]) != i for i, row in enumerate(rows, 1)):
+        errors.append("missing or incomplete NVMe trace")
+    if budget:
+        for field, value, limit in zip(("reads", "bytes", "font_open_seek_ms"),
+                                       (len(reads), sum(reads), estimate), budget):
+            if value is None or value > limit:
+                errors.append(f"{field}={value} limit={limit}")
+    return {"read_commands": len(reads), "read_bytes": sum(reads),
+            "write_commands": len(rows) - len(reads), "seeks": sum(int(x[3]) for x in rows),
+            "queue_us": sum(int(x[4]) for x in rows), "service_us": sum(int(x[5]) for x in rows),
+            "font_opens": opens, "estimated_font_open_seek_ms": estimate,
+            "guest_font_open_seek_ms": observed, "budget": budget, "errors": errors, "pass": not errors}
+
+
 def run(flow, package, work, settle=2.0, timeout=90, extra=None, keys="",
         style="default", machine_extra="", inject=False, master=None, fs="exfat",
-        icount=None, expect_workers=None, card_throttle=None, loader=None, probe=None):
+        icount=None, expect_workers=None, card_throttle=None, loader=None, probe=None,
+        populated=False, io_profile=None, io_budget=None, mttcg=False, watchdog=None):
     if QEMU is None:
         raise SystemExit("FENESTRA_QEMU is required")
     eg, store = ensure_installed(work, loader)
@@ -727,7 +775,7 @@ def run(flow, package, work, settle=2.0, timeout=90, extra=None, keys="",
     if fs == "exfat":
         if not hasattr(flow, "build_mbr_exfat"):
             raise SystemExit("FENESTRA_FLOW lacks build_mbr_exfat; use the repository flow")
-        flow.build_mbr_exfat(tree, card)
+        flow.build_mbr_exfat(tree, card, **({"populated": True} if populated else {}))
     else:
         build_mbr_fat32(flow, tree, card)
     run_dir = work / "run"
@@ -755,7 +803,7 @@ def run(flow, package, work, settle=2.0, timeout=90, extra=None, keys="",
             qemu=str(QEMU), bios=str(eg), store=str(store), card=str(card),
             sd_image=None, sd_card=False, fixtures=str(FIXTURES), nand=None,
             run_dir=str(run_dir), port=free_port(), timeout=timeout, settle=settle,
-            icount=icount, card_throttle=card_throttle, port_probe=probe,
+            mttcg=mttcg, watchdog=watchdog, icount=icount, card_throttle=card_throttle, port_probe=probe, io_profile=io_profile,
             minimal=False, no_store_prop=False,
             style=style, keys=keys, key_delay=4.0, machine_extra=machine_extra))
     finally:
@@ -781,7 +829,7 @@ def run(flow, package, work, settle=2.0, timeout=90, extra=None, keys="",
     out = {
         "package": str(package),
         "fs": fs,
-        "icount": icount,
+        "icount": icount, "mttcg": mttcg, "watchdog_fired": bool(result.get("watchdog")),
         "card_throttle": card_throttle,
         "inject": inject_out,
         "phase": pick("phase"), "stage": pick("stage"),
@@ -807,15 +855,19 @@ def run(flow, package, work, settle=2.0, timeout=90, extra=None, keys="",
         "written": sorted(files),
         "mem_reads": reads,
     }
+    if io_profile:
+        out["io"] = io_report((run_dir / "qemu.err.log").read_text(errors="replace"),
+                              out["loadtime"], io_budget)
     out["workers_match"] = ((out["worker_count"] == expect_workers)
                             if expect_workers is not None else None)
     if probe:
-        from port_v3 import check_bootrec
+        from port_v3 import check_bootrec, check_gated
         out["port_v3"] = ps
         out["bootrec"] = text("FENESTRA/BOOTREC.TXT")
-        if out["bootrec"] is not None:
-            count = (ps.get("final") or ps.get("cold") or {}).get("modules", 0)
-            failures = check_bootrec(out["bootrec"], probe.cycles, count)
+        if out["bootrec"] is not None or ps.get("gated"):
+            sample = ps.get("final") or ps.get("cold") or {}
+            failures = (check_gated(out["bootrec"], sample, probe.expected) if ps.get("gated") else
+                        check_bootrec(out["bootrec"], probe.cycles, sample.get("modules", 0)))
             if failures:
                 ps.update({"pass": False, "bootrec_errors": failures})
                 ps.setdefault("error", "BOOTREC validation failed")
@@ -856,7 +908,10 @@ def main():
     ap.add_argument("--card-throttle", default=None,
                     help="iops-read,iops-write,bps-read,bps-write served to the virtual card "
                          "(real-card speed from LOADTIME.TXT); omit for an instant card")
+    ap.add_argument("--audit-stacks", action="store_true")
+    add_io_options(ap)
     a = ap.parse_args()
+    parse_io(ap, a)
     if FIXTURES is None:
         sys.exit("FENESTRA_FIXTURES is required")
     if QEMU is None:
@@ -871,12 +926,20 @@ def main():
     probe = None
     if a.shutdown_during_load and (not a.warm_cycles or not a.expect_workers or a.expect_workers < 1):
         ap.error("--shutdown-during-load requires --warm-cycles and a positive --expect-workers")
-    if a.port_v3 or a.warm_cycles:
+    if a.reset_cycles:
+        if a.warm_cycles or a.io_profile or not a.expect_workers or a.expect_workers < 1:
+            ap.error("system reset requires --expect-workers and a separate run from warm or I/O probes")
+        a.machine_extra = ",".join(filter(None, (a.machine_extra, "reset-domains=on")))
+    if a.audit_stacks and (a.warm_cycles or a.reset_cycles):
+        ap.error("--audit-stacks is a single cold boot check")
+    if a.port_v3 or a.warm_cycles or a.reset_cycles or a.audit_stacks:
         from port_v3 import PortProbe
         if a.inject_app_ready:
             ap.error("Port v3 waits for APP_READY from the loader")
         try:
             probe = PortProbe(package, a.expect_workers, a.warm_cycles, a.port_elf, a.shutdown_during_load)
+            probe.reset_cycles = a.reset_cycles
+            probe.audit_stacks = a.audit_stacks
         except (OSError, ValueError, KeyError) as exc:
             ap.error(str(exc))
     if a.settle is None:
@@ -885,6 +948,7 @@ def main():
                   style=a.style, machine_extra=a.machine_extra,
                   extra=scenario_extra(a.scenario) if a.scenario else None,
                   inject=a.inject_app_ready, master=a.master, fs=a.fs,
+                  mttcg=a.mttcg, watchdog=a.watchdog, populated=a.populated, io_profile=a.io_profile, io_budget=a.io_budget,
                   icount=a.icount, expect_workers=a.expect_workers, loader=a.loader, probe=probe,
                   card_throttle=tuple(int(x) for x in a.card_throttle.split(",")) if a.card_throttle else None)
     summary["scenario"] = a.scenario or ("warm" if a.warm_cycles else "cold")
@@ -892,7 +956,7 @@ def main():
     print(json.dumps(summary, indent=1))
     recovered = (a.shutdown_during_load and summary["port_v3"].get("pass")
                  and (summary["stage"], summary["result"]) == (9, 13))
-    ok = (summary["phase"] == 4 and (summary["result"] == 0 or recovered)
+    ok = (not summary["watchdog_fired"] and summary["phase"] == 4 and (summary["result"] == 0 or recovered)
           and summary["exceptions"] == 0 and not summary["fault29"])
     if ok and summary["worker_count"] is not None and summary["worker_count"] > 64:
         sys.exit("invalid worker count, use --port-v3 for FNP1 v3 packages")
@@ -900,7 +964,7 @@ def main():
         ok = summary["worker_count"] == a.expect_workers
     if probe:
         ok = ok and summary["port_v3"].get("pass") and "card_error" not in summary
-    sys.exit(0 if ok else 1)
+    sys.exit(0 if ok and summary.get("io", {}).get("pass", True) else 1)
 
 
 if __name__ == "__main__":

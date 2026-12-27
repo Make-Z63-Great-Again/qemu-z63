@@ -11,7 +11,10 @@ READY mount from NF_UNAVAILABLE/FAILED on an erased or mismatched image.
 import argparse
 import json
 import os
+import re
+import shutil
 import socket
+import tempfile
 import struct
 import subprocess
 import sys
@@ -91,6 +94,7 @@ def main():
     ap.add_argument("--qemu", default=os.environ.get("FENESTRA_QEMU"))
     ap.add_argument("--sapp", required=True, help="local ZFlashCore SAPP-Z6III-*.bin (not in the repo)")
     ap.add_argument("--nand", required=True)
+    ap.add_argument("--card", type=Path, help="copy a private virtual card into the run directory")
     ap.add_argument("--snor")
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--port", type=int, default=4521)
@@ -102,17 +106,44 @@ def main():
                     help="use -icount shift=N,sleep=off (payload waits on CNTPCT)")
     ap.add_argument("--machine-extra", default="")
     a = ap.parse_args()
-    run = Path(a.run_dir)
+    if not a.qemu or not os.environ.get("FENESTRA_QEMU_LOCK"):
+        ap.error("set FENESTRA_QEMU and FENESTRA_QEMU_LOCK")
+    if a.machine_extra and not all(re.fullmatch(r"[a-z0-9-]+=[a-zA-Z0-9_:-]+", pair)
+                                   and pair.split("=", 1)[0] not in ("sapp", "nand", "snor-user")
+                                   for pair in a.machine_extra.split(",")):
+        ap.error("machine-extra may not override media or supply paths")
+    for value in (a.sapp, a.run_dir, a.nand, a.snor, a.card, os.environ["FENESTRA_QEMU_LOCK"]):
+        if value and any(str(p).lower().startswith(("e:", "\\\\", "/dev/")) or "," in str(p)
+                         for p in (value, Path(value).absolute())):
+            ap.error("expected a local path")
+        if value and (str(Path(value).resolve()).lower().startswith(("e:", "\\\\", "/dev/"))
+                      or "," in str(Path(value).resolve())):
+            ap.error("expected a local path")
+    run = Path(a.run_dir).resolve()
     run.mkdir(parents=True, exist_ok=True)
-    # Never race another QEMU run.
-    if subprocess.run(["powershell", "-NoProfile", "-Command",
-                       "@(Get-Process *qemu* -ErrorAction SilentlyContinue).Count"],
-                      capture_output=True, text=True).stdout.strip() != "0":
-        sys.exit("another qemu process is running; refusing to start")
+    lock = Path(os.environ["FENESTRA_QEMU_LOCK"])
+    token = f"sapp-probe {os.getpid()} {time.time_ns()}"
+    with lock.open("x") as stream:
+        stream.write(token)
+    try:
+        return probe(a, run)
+    finally:
+        if lock.exists() and lock.read_text() == token:
+            lock.unlink()
+
+
+def probe(a, run):
+    private = Path(tempfile.mkdtemp(prefix="media-", dir=run))
+
+    def copy(src, name):
+        if not Path(src).is_file():
+            raise ValueError("private regular file required")
+        return Path(shutil.copyfile(src, private / name)).as_posix()
+
     mach = "nikon-z63,sapp=%s,nand=%s,mcu-peer=off,body-resume=off,power-off=continue" % (
-        Path(a.sapp).as_posix(), Path(a.nand).as_posix())
+        Path(a.sapp).resolve().as_posix(), copy(a.nand, "nand.img"))
     if a.snor:
-        mach += ",snor-user=%s" % Path(a.snor).as_posix()
+        mach += ",snor-user=" + copy(a.snor, "snor.bin")
     if a.machine_extra:
         mach += "," + a.machine_extra
     cmd = [a.qemu, "-name", "z63sapp", "-machine", mach,
@@ -120,6 +151,8 @@ def main():
            "-display", "none", "-monitor", "none", "-serial", "null",
            "-qmp", "tcp:127.0.0.1:%d,server=on,wait=off" % a.port,
            "-action", "shutdown=pause"]
+    if a.card:
+        cmd += ["-drive", "if=none,id=sappcard,format=raw,file=" + copy(a.card, "card.raw")]
     if a.icount_shift is not None:
         cmd += ["-icount", "shift=%d,sleep=off" % a.icount_shift]
     env = dict(os.environ)
@@ -128,6 +161,7 @@ def main():
     err = open(run / "qemu-stderr.log", "wb")
     out = open(run / "qemu-stdout.log", "wb")
     p = subprocess.Popen(cmd, stdout=out, stderr=err, env=env, cwd=str(run))
+    wbs = []
     try:
         q = None
         deadline = time.time() + 15
@@ -190,9 +224,21 @@ def main():
             p.wait(timeout=5)
         except Exception:
             p.kill()
+            p.wait()
         err.close()
         out.close()
-    return 0
+    lines = (run / "qemu-stderr.log").read_text(errors="replace").splitlines()
+    return check_media(wbs, lines, a.card is not None)
+
+
+def check_media(wbs, lines, card):
+    io = [line for line in lines if "Z63_SAPP_IO " in line]
+    reads = sum("q=1 op=2 " in line and line.endswith("status=0") for line in io)
+    writes = sum("q=1 op=1 " in line and line.endswith("status=0") for line in io)
+    print(f"SAPP reads={reads} writes={writes}")
+    ready = any(w["mount"] == w["boot_mount"] == 2 and (not card or w.get("card") == 4)
+                for w in wbs)
+    return 0 if ready and (not card or reads and all(x.endswith("status=0") for x in io)) else 1
 
 
 if __name__ == "__main__":
