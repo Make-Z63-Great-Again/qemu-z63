@@ -115,6 +115,14 @@ The Port ELF has no debug info, so replay-incidents.py reads symbols from the pa
 Two incidents remain unsupported in the legacy replay. The v3 probe above covers retained-RTOS wake separately.
 
 - Card speed. Block throttling cannot reproduce the camera's file-open cost. The timeout check reads BOOTREC and reports individual WLM rows with rc=7 even when the summary says timed_out=0. A timeout alone does not establish its cause.
-- Warm reboot. After QEMU `system_reset` no package reaches phase 4, fixed or not, so it is not a verdict. The shutdown page restore is checked directly instead.
+- Warm reboot. Legacy replay checks shutdown page restore and sets warm_supported to null. Use the separate -ResetCycles probe to measure a real system reset.
 
 Sensor readout, image quality and encoding cannot be replayed at all; they need the camera.
+
+## C2.01 opt-in parity probes
+
+See [the parity runbook](../docs/p0-parity.md) for the full-tree patches,
+commands, observed failures and limits. The coldboot and replay wrappers both
+accept `-Populated`, `-IoProfile trace|delay`, `-IoBudget 'commands,bytes[,ms]'`,
+`-MTTCG`, `-Watchdog` and `-ResetCycles`. Coldboot also accepts `-AuditStacks`.
+Use separate work directories for each run. Compare like-for-like settle times.
