@@ -115,7 +115,7 @@ def sap_reply(usb, ep, request_id, nonce):
     raise TimeoutError("no SAP1 completion")
 
 
-def verify_plugin(port, name, data, check, action):
+def verify_plugin(port, name, data, check, action, test_write):
     from ptp import UsbIp
     usb = UsbIp(f"127.0.0.1:{port}")
     nonce = os.urandom(8)
@@ -150,6 +150,8 @@ def verify_plugin(port, name, data, check, action):
         if not data or reply[24:] != struct.pack('<II', len(data), zlib.crc32(data)):
             raise ValueError("SAPP file size or CRC mismatch")
         print(f"SAPP CARD_HASH bytes={len(data)} match=True", flush=True)
+        if test_write:
+            send(0x29, 2, epoch + b"PROBE.BIN")
         if check:
             send(0x14, 2, operand)
             print("SAPP PATCH_CHECK pass=True")
@@ -178,6 +180,7 @@ def main():
     ap.add_argument("--verify-plugin", help="compare SAPP CARD_HASH to a root exFAT plugin")
     ap.add_argument("--original", type=Path, help="private EG reference for exact rollback validation")
     ap.add_argument("--virtual-action", choices=("install", "revert"))
+    ap.add_argument("--test-card-write", action="store_true", help="rename an inert marker in a private card copy")
     ap.add_argument("--check-plugin", action="store_true", help="also request read-only PATCH_CHECK")
     ap.add_argument("--lock-timeout", type=float, default=0)
     ap.add_argument("--run-dir", required=True)
@@ -192,6 +195,8 @@ def main():
     a = ap.parse_args()
     if not a.qemu or not os.environ.get("FENESTRA_QEMU_LOCK"):
         ap.error("set FENESTRA_QEMU and FENESTRA_QEMU_LOCK")
+    if a.test_card_write and (not a.verify_plugin or a.check_plugin or a.virtual_action):
+        ap.error("test-card-write requires a separate verify-plugin run")
     if a.original and a.virtual_action != "revert":
         ap.error("--original is only for revert")
     if a.virtual_action == "revert" and not a.original:
@@ -266,7 +271,10 @@ def probe(a, run):
     if a.card:
         cmd += ["-drive", "if=none,id=sappcard,format=raw,file=" + copy(a.card, "card.raw")]
     if a.verify_plugin:
-        data = exfat_files(private / "card.raw")[a.verify_plugin]
+        files = exfat_files(private / "card.raw")
+        data = files[a.verify_plugin]
+        if a.test_card_write and files != {a.verify_plugin: data, "PROBE.BIN": b"virtual card marker"}:
+            raise ValueError("expected only plugin and inert marker on virtual card")
     if a.icount_shift is not None:
         cmd += ["-icount", "shift=%d,sleep=off" % a.icount_shift]
     env = dict(os.environ)
@@ -317,7 +325,7 @@ def probe(a, run):
                         q.cmd("pmemsave", val=0x840200000, size=0x100000, filename=initial.as_posix())
                         ensure_identity(find_whiteboards(initial.read_bytes(), 0x840200000))
                         q.cmd("cont")
-                    verify_plugin(port, a.verify_plugin, data, a.check_plugin, a.virtual_action)
+                    verify_plugin(port, a.verify_plugin, data, a.check_plugin, a.virtual_action, a.test_card_write)
                 except (OSError, ValueError, KeyError) as exc:
                     failure = str(exc)
                     print("SAPP verification failed", failure)
@@ -370,6 +378,12 @@ def probe(a, run):
     lines = (run / "qemu-stderr.log").read_text(errors="replace").splitlines()
     if check_media(wbs, lines, a.card is not None) or failure is not None:
         return 1
+    if a.test_card_write:
+        updated = exfat_files(private / "card.raw")
+        renamed = (updated == {a.verify_plugin: data, "SAPPLED.BIN": b"virtual card marker"}
+                   and any("Z63_SAPP_IO q=1 op=1 " in line for line in lines))
+        print(f"SAPP marker rename verified={renamed}")
+        return int(not renamed)
     if a.virtual_action:
         return check_changes(private, a.nand, a.original)
     return 0

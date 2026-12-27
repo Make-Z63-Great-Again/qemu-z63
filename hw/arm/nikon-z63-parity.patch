@@ -1,5 +1,5 @@
 diff --git a/hw/arm/nikon-z63.c b/hw/arm/nikon-z63.c
-index 18d1157..4dfdb54 100644
+index 18d1157..2785011 100644
 --- a/hw/arm/nikon-z63.c
 +++ b/hw/arm/nikon-z63.c
 @@ -35,6 +35,7 @@
@@ -193,12 +193,16 @@ index 18d1157..4dfdb54 100644
      if (!(s->li_ready && s->cpu3_entry != 0 && machine->smp.cpus > 3)) {
          return;
      }
-@@ -4796,7 +4929,13 @@ static void z63_init(MachineState *machine)
+@@ -4796,7 +4929,17 @@ static void z63_init(MachineState *machine)
          qst[5] = 1;
          qst[8] = 0x1000;
          uint8_t *scr = memory_region_get_ram_ptr(&s->sapp_scratch);
 -        *(uint64_t *)(scr + 0x1da00) = 0x40000;
 +        s->sapp_card = blk_by_name("sappcard");
++        if (s->sapp_card) {
++            blk_set_perm(s->sapp_card, BLK_PERM_CONSISTENT_READ | BLK_PERM_WRITE,
++                         BLK_PERM_CONSISTENT_READ, &error_fatal);
++        }
 +        int64_t size = s->sapp_card ? blk_getlength(s->sapp_card) : 0;
 +        if (size < 0 || size % 512) {
 +            error_report("Z63_SAPP: invalid virtual card length");
@@ -208,7 +212,7 @@ index 18d1157..4dfdb54 100644
          *(uint32_t *)(scr + 0x1da00 + 0x80) = 9u << 16;
          error_report("Z63_SAPP: loaded %zu bytes at 0x%llx, direct C entry "
                       "rvbar=0x%llx (EG/Linux not started)",
-@@ -5522,6 +5661,16 @@ static void z63_init(MachineState *machine)
+@@ -5522,6 +5665,16 @@ static void z63_init(MachineState *machine)
                       "not measured -- override with -machine soc-revision=N)",
                       (uint64_t)Z63_TOP_BASE, s->soc_revision, s->soc_chip_id);
 
@@ -225,7 +229,7 @@ index 18d1157..4dfdb54 100644
          memcpy(ram + (Z63_IMAGE_LOAD_BASE - Z63_IMAGE_WINDOW_BASE), buf, len);
          error_report("Z63: loaded %zu bytes at 0x%08" PRIx64
                       ", entry rvbar=0x%08" PRIx64,
-@@ -6804,6 +6953,8 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
+@@ -6804,6 +6957,8 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
          "A USB cable with VBUS in the camera's USB-C port (GPIO port 14 "
          "bit 10): on or off; settable at run time with qom-set. On by "
          "default when usbip= is given.");

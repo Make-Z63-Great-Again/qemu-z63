@@ -134,7 +134,7 @@ NAND, EG and user NOR into a unique directory before launching QEMU. It
 requires the shared lock, successful NVMe reads, both NAND mounts READY
 and card state 4. The guest uses the direct C entry and skips PCIe assembly
 initialization. The queue accepts 512-byte sectors, page-aligned PRPs and at
-most one list page. Card write and flush support has no guest write test.
+most one list page. The separate marker test below exercises a card write and flush.
 
 ```powershell
 python -B -c "import sys,pathlib; sys.path.insert(0,'z63-tools'); import fenestra_flow as f; f.build_mbr_exfat({'loader.zplugin':pathlib.Path(sys.argv[1]).read_bytes()},pathlib.Path(sys.argv[2]))" $loader "$runs/sapp.raw"
@@ -177,3 +177,19 @@ For the identity control, only version strings in a private EG copy were
 changed to C2.02. SAPP itself still returned successful PATCH_CHECK. The
 probe checks the whiteboard separately and rejects this mismatch. This is
 a host guard. It does not establish a rejection by the guest installer.
+
+### Card write control
+
+Build a separate card with a plugin and an inert marker. The test only
+accepts these two entries, renames the marker via SAPP in the private copy,
+and checks the directory and plugin contents again after QEMU exits.
+
+```powershell
+python -B -c "import sys,pathlib; sys.path.insert(0,'z63-tools'); import fenestra_flow as f; f.build_mbr_exfat({'loader.zplugin':pathlib.Path(sys.argv[1]).read_bytes(),'PROBE.BIN':b'virtual card marker'},pathlib.Path(sys.argv[2]))" $loader "$runs/write.raw"
+python -B z63-tools/sapp_probe.py --sapp $payload --bios $egCopy --nand $nandCopy --snor $userCopy --card "$runs/write.raw" --run-dir "$runs/write" --verify-plugin loader.zplugin --test-card-write --seconds 4 --lock-timeout 600
+```
+
+The first attempt hit the block layer write permission assertion. After
+claiming write permission on the virtual backend, QEMU reported
+`Z63_SAPP_IO q=1 op=1 lba=511 nlb=1 status=0` followed by a successful flush.
+The probe reported `SAPP reads=8 writes=1` and `SAPP marker rename verified=True`.
