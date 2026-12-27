@@ -31,6 +31,14 @@ param(
     [int]$ExpectWorkers = -1,
     [double]$SettleSec = 0,
     [int]$Icount = -1,
+    [ValidateRange(0,10)][int]$ResetCycles = 0,
+    [switch]$MTTCG,
+    [switch]$AuditStacks,
+    [string]$SappMedia,
+    [double]$Watchdog,
+    [switch]$Populated,
+    [ValidateSet('trace', 'delay')][string]$IoProfile,
+    [string]$IoBudget,
     [switch]$Keep
 )
 $ErrorActionPreference = 'Stop'
@@ -38,7 +46,7 @@ $Python = if ($env:FENESTRA_PYTHON) { $env:FENESTRA_PYTHON } else { (Get-Command
 if (-not $Python) { throw "python not found, set FENESTRA_PYTHON" }
 $LockPath = if ($env:FENESTRA_QEMU_LOCK) { $env:FENESTRA_QEMU_LOCK } else { Join-Path $env:TEMP 'qemu-z63.lock' }
 
-foreach ($path in @($Pkg, $Work, $Loader, $PortElf)) {
+foreach ($path in @($Pkg, $Work, $Loader, $PortElf, $SappMedia)) {
     if ($path -and [IO.Path]::GetFullPath($path) -match '^(?:[Ee]:|\\)') { throw "Refusing path $path" }
 }
 $PkgFull = [IO.Path]::GetFullPath($Pkg)
@@ -62,8 +70,8 @@ while ($true) {
         break
     } catch [System.IO.IOException] {
         if ($waited -ge 1800) { throw "qemu.lock busy for ${waited}s: $LockPath" }
-        Start-Sleep -Seconds 2
-        $waited += 2
+        Start-Sleep -Milliseconds 300
+        $waited += 0.3
     }
 }
 
@@ -71,6 +79,14 @@ $code = 1
 try {
     $pyArgs = @('-B', (Join-Path $PSScriptRoot 'qemu-coldboot.py'), '--pkg', $PkgFull,
         '--work', $WorkFull, '--timeout', [string]$TimeoutSec, '--fs', $Fs)
+    if ($ResetCycles) { $pyArgs += @('--reset-cycles', [string]$ResetCycles) }
+    if ($MTTCG) { $pyArgs += '--mttcg' }
+    if ($SappMedia) { $pyArgs += @('--sapp-media', [IO.Path]::GetFullPath($SappMedia)) }
+    if ($AuditStacks) { $pyArgs += '--audit-stacks' }
+    if ($Watchdog) { $pyArgs += @('--watchdog', [string]$Watchdog) }
+    if ($Populated) { $pyArgs += '--populated' }
+    if ($IoProfile) { $pyArgs += @('--io-profile', $IoProfile) }
+    if ($IoBudget) { $pyArgs += @('--io-budget', $IoBudget) }
     if ($Scenario) { $pyArgs += @('--scenario', $Scenario) }
     if ($Loader) { $pyArgs += @('--loader', [IO.Path]::GetFullPath($Loader)) }
     if ($PortV3) { $pyArgs += '--port-v3' }
@@ -134,6 +150,7 @@ try {
             Write-Host ("injected shutdown/wake armed={0} warm_count={1} menu={2} modules={3}" -f $cycle.off.armed, $cycle.resumed.warm_count, $cycle.resumed.menu_attached, $cycle.resumed.modules)
         }
     }
+    if ($s.io) { Write-Host ("IO " + ($s.io | ConvertTo-Json -Compress)) }
     if ($s.loadtime) { Write-Host ("LOADTIME: " + (($s.loadtime -replace "`n", ' | ').Trim(' |'))) }
     Write-Host ("details: " + (Join-Path $WorkFull 'coldboot.json'))
     if ($code -ne 0) { Write-Host ("FAIL drive={0} gate={1} diag={2}" -f $s.drive, $s.gate, ($s.diag -join ',')) }

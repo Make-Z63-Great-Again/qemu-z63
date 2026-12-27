@@ -1,0 +1,130 @@
+diff --git a/hw/nvme/ctrl.c b/hw/nvme/ctrl.c
+index 8463fd3..edb8c1d 100644
+--- a/hw/nvme/ctrl.c
++++ b/hw/nvme/ctrl.c
+@@ -4796,6 +4796,9 @@ static void nvme_free_sq(NvmeSQueue *sq, NvmeCtrl *n)
+     uint16_t offset = sq->sqid << 3;
+
+     n->sq[sq->sqid] = NULL;
++    if (sq->service_timer) {
++        timer_free(sq->service_timer);
++    }
+     qemu_bh_delete(sq->bh);
+     if (sq->ioeventfd_enabled) {
+         memory_region_del_eventfd(&n->iomem,
+@@ -7776,6 +7779,63 @@ static NvmeAtomic *nvme_get_atomic(NvmeCtrl *n, NvmeCmd *cmd)
+     return NULL;
+ }
+
++/* Hold the head in the guest SQ. Never sleep in the BQL or retain requests
++ * across queue deletion. Profile 1 measures, 2 also schedules service. */
++static void nvme_service_ready(void *opaque)
++{
++    NvmeSQueue *sq = opaque;
++
++    sq->service_paid = true;
++    qemu_bh_schedule(sq->bh);
++}
++
++static bool nvme_service_wait(NvmeSQueue *sq, NvmeCmd *cmd)
++{
++    NvmeCtrl *n = sq->ctrl;
++    NvmeRwCmd *rw = (NvmeRwCmd *)cmd;
++    NvmeNamespace *ns;
++    uint64_t lba = le64_to_cpu(rw->slba);
++    uint32_t blocks = le16_to_cpu(rw->nlb) + 1;
++    int64_t now, wait, service;
++    uint64_t bytes;
++    bool seek;
++
++    if (sq->service_timer && timer_pending(sq->service_timer)) {
++        return true;
++    }
++    if (sq->service_paid) {
++        sq->service_paid = false;
++        return false;
++    }
++    if (cmd->opcode != NVME_CMD_READ && cmd->opcode != NVME_CMD_WRITE) {
++        return false;
++    }
++    ns = nvme_ns(n, le32_to_cpu(cmd->nsid));
++    if (!ns) {
++        return false;
++    }
++    now = qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);
++    bytes = nvme_l2b(ns, blocks);
++    seek = n->io_sequence && n->io_next_lba != lba;
++    n->io_next_lba = lba + blocks;
++    wait = MAX(n->io_available - now, 0);
++    /* 256 MB/s, deterministic jitter, additional random access latency. */
++    service = 80 + bytes / 256 + seek * 900 + (++n->io_sequence * 37u % 101);
++    n->io_available = now + wait + service;
++    fprintf(stderr, "NVME_IO seq=%u op=%c lba=%" PRIu64 " bytes=%" PRIu64
++            " seek=%d wait_us=%" PRId64 " service_us=%" PRId64 "\n",
++            n->io_sequence, cmd->opcode == NVME_CMD_READ ? 'R' : 'W',
++            lba, bytes, seek, wait, service);
++    if (n->io_profile == 1) {
++        return false;
++    }
++    if (!sq->service_timer) {
++        sq->service_timer = timer_new_us(QEMU_CLOCK_VIRTUAL, nvme_service_ready, sq);
++    }
++    timer_mod(sq->service_timer, n->io_available);
++    return true;
++}
++
+ static void nvme_process_sq(void *opaque)
+ {
+     NvmeSQueue *sq = opaque;
+@@ -7803,6 +7863,9 @@ static void nvme_process_sq(void *opaque)
+             break;
+         }
+
++        if (sq->sqid && n->io_profile && nvme_service_wait(sq, &cmd)) {
++            return;
++        }
+         atomic = nvme_get_atomic(n, &cmd);
+
+         cmd_is_atomic = false;
+@@ -7894,6 +7957,9 @@ static void nvme_ctrl_reset(NvmeCtrl *n, NvmeResetType rst)
+     NvmeNamespace *ns;
+     int i;
+
++    n->io_sequence = 0;
++    n->io_available = 0;
++    n->io_next_lba = 0;
+     for (i = 1; i <= NVME_MAX_NAMESPACES; i++) {
+         ns = nvme_ns(n, i);
+         if (!ns) {
+@@ -9370,6 +9436,7 @@ static void nvme_exit(PCIDevice *pci_dev)
+ }
+
+ static const Property nvme_props[] = {
++    DEFINE_PROP_UINT8("x-io-profile", NvmeCtrl, io_profile, 0),
+     DEFINE_BLOCK_PROPERTIES(NvmeCtrl, namespace.blkconf),
+     DEFINE_PROP_LINK("pmrdev", NvmeCtrl, pmr.dev, TYPE_MEMORY_BACKEND,
+                      HostMemoryBackend *),
+diff --git a/hw/nvme/nvme.h b/hw/nvme/nvme.h
+index d66f7dc..60e31c4 100644
+--- a/hw/nvme/nvme.h
++++ b/hw/nvme/nvme.h
+@@ -499,6 +499,8 @@ static inline const char *nvme_io_opc_str(uint8_t opc)
+ }
+
+ typedef struct NvmeSQueue {
++    QEMUTimer *service_timer;
++    bool service_paid;
+     struct NvmeCtrl *ctrl;
+     uint16_t    sqid;
+     uint16_t    cqid;
+@@ -640,6 +642,10 @@ typedef struct NvmeCtrl {
+     NvmeNamespace   *namespaces[NVME_MAX_NAMESPACES + 1];
+     NvmeSQueue      **sq;
+     NvmeCQueue      **cq;
++    uint8_t         io_profile;
++    uint32_t        io_sequence;
++    uint64_t        io_next_lba;
++    int64_t         io_available;
+     NvmeSQueue      admin_sq;
+     NvmeCQueue      admin_cq;
+     NvmeIdCtrl      id_ctrl;

@@ -24,6 +24,7 @@ host/mksappatch.py (override with ZFLASHCORE_HOST) so the wire format stays
 single-sourced. The QEMU machine model is hw/arm/nikon-z63-pluginstore.h.
 """
 import argparse
+import re
 import hashlib
 import importlib.util
 import json
@@ -797,7 +798,7 @@ def _exfat_file_entries(name, attr, first_cluster, size):
 
 
 def build_mbr_exfat(files, out_path, part_lba=63, part_secs=262272,
-                    cluster_shift=6):
+                    cluster_shift=6, populated=False):
     """Real-camera-style exFAT card: MBR partition 0x07 at LBA 63, 32 KiB
     clusters, long UTF-16LE names in root/sub-directory entries.
 
@@ -806,6 +807,13 @@ def build_mbr_exfat(files, out_path, part_lba=63, part_secs=262272,
     raw[14..], which Port's catalog.c expects. Pure Python, no mkfs.exfat.
     """
     SEC = 512
+    if populated:
+        # 8 directories spanning two clusters each, with holes between extents.
+        if any(k.upper() == "DCIM" for k in files):
+            raise ValueError("DCIM already supplied")
+        files = {"DCIM": {f"{100+i}NZ63": {f"DSC_{j:04}.JPG": b"dcim"
+                                          for j in range(384)} for i in range(8)}, **files}
+        part_secs = 524544
     # part_secs=262272 makes ClusterCount 4096 (a multiple of 8): the stock
     # exFAT directory scan (0x4090df30) miscomputes its bitmap remainder when
     # ClusterCount % 8 != 0 and the bitmap is an exact sector multiple.
@@ -846,17 +854,17 @@ def build_mbr_exfat(files, out_path, part_lba=63, part_secs=262272,
     next_cluster = [2]
     allocated = set()
 
-    def alloc(n):
+    def alloc(n, stride=1):
         if n <= 0:
             return 0
         first = next_cluster[0]
-        if first + n > cluster_count + 2:
+        if first + n * stride > cluster_count + 2:
             raise ValueError("card full")
         for k in range(n):
-            c = first + k
+            c = first + k * stride
             allocated.add(c)
-            fat[c] = (c + 1) if k < n - 1 else 0xFFFFFFFF
-        next_cluster[0] += n
+            fat[c] = (c + stride) if k < n - 1 else 0xFFFFFFFF
+        next_cluster[0] += n * stride
         return first
 
     def cl_offset(c):
@@ -883,7 +891,7 @@ def build_mbr_exfat(files, out_path, part_lba=63, part_secs=262272,
     def allocate_tree(node, path, is_root=False):
         nbytes = (3 if is_root else 0) * 32 + dir_entry_count(node) * 32
         nclus = max(1, (nbytes + csize - 1) // csize)
-        plan[path] = (alloc(nclus), nclus, "dir", nbytes)
+        plan[path] = (alloc(nclus, 2 if populated else 1), nclus, "dir", nbytes)
         for name, val in node.items():
             p = path + (name,)
             if isinstance(val, dict):
@@ -945,7 +953,10 @@ def build_mbr_exfat(files, out_path, part_lba=63, part_secs=262272,
         fc, nclus, _, nbytes = plan[path]
         if len(blob) > nclus * csize:
             raise ValueError("exFAT directory %r overflow" % (path,))
-        img[cl_offset(fc):cl_offset(fc) + len(blob)] = blob
+        for i in range(0, len(blob), csize):
+            chunk = blob[i:i+csize]
+            img[cl_offset(fc):cl_offset(fc) + len(chunk)] = chunk
+            fc = fat[fc]
         for val, p in dirs:
             emit_dir(val, p, False)
 
@@ -1167,6 +1178,34 @@ class Qmp:
             return {"error": str(e)}
 
 
+def watchdog_snapshot(q, run):
+    q.cmd("stop")
+    cores = []
+    for cpu in q.cmd("query-cpus-fast"):
+        index = cpu["cpu-index"]
+        regs = q.cmd("human-monitor-command", **{"command-line": "info registers", "cpu-index": index})
+        core = {"cpu": index, "registers": regs, "frames": []}
+        cores.append(core)
+        match = re.search(r"\bX29=([0-9a-fA-F]+)", regs)
+        if not match:
+            continue
+        fp = int(match[1], 16)
+        for _ in range(16):
+            if fp % 16 or not 0xa00000000 <= fp <= 0xa40000000 - 16:
+                break
+            pair = q.mem(fp, 4, physical=True)
+            if len(pair) != 4:
+                break
+            core["frames"].append(hex(pair[2] | pair[3] << 32))
+            prev = pair[0] | pair[1] << 32
+            if prev <= fp:
+                break
+            fp = prev
+    (run / "watchdog.json").write_text(json.dumps(cores, indent=2))
+    q.cmd("system_reset")
+    q.cmd("cont")
+
+
 def cmd_run(a):
     probe = getattr(a, "port_probe", None)
     fixtures = Path(a.fixtures) if a.fixtures else None
@@ -1242,9 +1281,17 @@ def cmd_run(a):
                     absf(a.card),
                     "-device", "nvme,drive=cf,serial=Z63CF0001,"
                     "bus=dw-pcie,addr=0"]
+    if getattr(a, "io_profile", None):
+        if not a.card:
+            raise ValueError("I/O profile requires NVMe")
+        cmd[-1] += ",x-io-profile=" + ("2" if a.io_profile == "delay" else "1")
     if a.sd_image:
         cmd += ["-drive", "if=sd,file=%s,format=raw" %
                 absf(a.sd_image)]
+    if getattr(a, "mttcg", False):
+        if getattr(a, "icount", None) is not None:
+            raise ValueError("MTTCG cannot use icount")
+        cmd += ["-accel", "tcg,thread=multi"]
     if getattr(a, "icount", None) is not None:
         cmd += ["-icount", "shift=%d,sleep=off" % a.icount]
     if probe and probe.gdb_port:
@@ -1273,7 +1320,18 @@ def cmd_run(a):
         ready = None
         early = probe and probe.early
         start_probe = False
+        last_progress = time.monotonic()
+        last_ctrl = None
+        watchdog = getattr(a, "watchdog", None)
         while time.time() - t0 < a.timeout and p.poll() is None:
+            if watchdog:
+                ctrl = q.mem(0x401ff000, 7)
+                if len(ctrl) == 7 and ctrl != last_ctrl:
+                    last_ctrl, last_progress = ctrl, time.monotonic()
+                if time.monotonic() - last_progress >= watchdog:
+                    result["watchdog"] = True
+                    watchdog_snapshot(q, run)
+                    break
             v = q.mem(0x401ff000, 8 if early else 1)
             if v and v[0] in (2, 4):
                 ready = round(time.time() - t0, 2)
@@ -1282,6 +1340,11 @@ def cmd_run(a):
             if early and len(v) == 8 and v[0] == 3 and v[2] and v[5] >= 7 and v[1] & (1 << 13):
                 start_probe = True
                 break
+            if getattr(a, "mttcg", False):
+                # Interleave short, uneven vCPU pauses with timer delivery.
+                q.cmd("stop")
+                time.sleep(0.001 * (1 + time.monotonic_ns() % 7))
+                q.cmd("cont")
             time.sleep(0.01 if early and v and v[0] else 0.1 if early else 0.5)
         if start_probe:
             result["port_state"] = probe(q, a.timeout, a.settle)
@@ -1289,7 +1352,10 @@ def cmd_run(a):
             time.sleep(a.settle)
         result["ready_seconds"] = ready
         result["qemu_exited"] = p.poll()
-        v = probe.control(q, 40) if start_probe else q.mem(0x401ff000, 40)
+        if start_probe and result["port_state"].get("pass"):
+            v = probe.control(q, 40)
+        else:
+            v = q.mem(0x401ff000, 40)
         result["ctrl"] = [hex(x) for x in v]
         if len(v) >= 40:
             result["phase"] = v[0]
@@ -1370,6 +1436,7 @@ def cmd_run(a):
             p.wait(timeout=5)
         except Exception:
             p.kill()
+            p.wait()
         err.close()
         out.close()
     return 0

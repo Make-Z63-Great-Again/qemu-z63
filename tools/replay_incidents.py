@@ -440,7 +440,7 @@ def run_boot(flow, package, work, a, gdb_port, state, eg, store, card):
     orig_cmd = flow.Qmp.cmd
 
     def cmd(self, execute, **args):
-        if execute == "quit" and state["replay"] is None:
+        if execute == "quit" and state["replay"] is None and not (run_dir / "watchdog.json").exists():
             try:
                 if a.mode == "inject":
                     # qemu-coldboot.py's own path: APP_READY dispatched from
@@ -462,7 +462,7 @@ def run_boot(flow, package, work, a, gdb_port, state, eg, store, card):
             qemu=str(qc.QEMU), bios=str(eg), store=str(store), card=str(card),
             sd_image=None, sd_card=False, fixtures=str(qc.FIXTURES), nand=None,
             run_dir=str(run_dir), port=qc.free_port(), timeout=a.timeout, settle=0,
-            icount=a.icount, card_throttle=throttle, minimal=False, no_store_prop=False,
+            mttcg=a.mttcg, watchdog=a.watchdog, io_profile=a.io_profile, icount=a.icount, card_throttle=throttle, minimal=False, no_store_prop=False,
             style="default", keys="", key_delay=4.0, machine_extra=""))
     finally:
         sys.stdout = saved
@@ -475,18 +475,45 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pkg", required=True)
     ap.add_argument("--work", required=True)
-    ap.add_argument("--offs", required=True, help="JSON written by tools/port_offs.py")
+    ap.add_argument("--expect-workers", type=int)
+    ap.add_argument("--loader", type=Path)
+    ap.add_argument("--offs", help="JSON written by tools/port_offs.py")
     ap.add_argument("--fs", choices=["exfat", "fat32"], default="exfat")
     ap.add_argument("--mode", choices=["default", "inject"], default="default",
                     help="inject = qemu-coldboot --inject-app-ready (ar_src=1); not the camera's path")
-    ap.add_argument("--icount", type=int, default=0)
+    ap.add_argument("--icount", type=int)
     ap.add_argument("--card-throttle", default=None,
                     help="iops-read,iops-write,bps-read,bps-write served to the virtual card")
     ap.add_argument("--settle", type=float, default=6.0)
     ap.add_argument("--timeout", type=float, default=120)
+    qc.add_io_options(ap)
     a = ap.parse_args()
+    qc.parse_io(ap, a)
+    if not a.mttcg and a.icount is None:
+        a.icount = 0
     package, work = Path(a.pkg).resolve(), Path(a.work).resolve()
     work.mkdir(parents=True, exist_ok=True)
+    if a.reset_cycles:
+        if not a.expect_workers or a.expect_workers < 1 or a.io_profile or a.card_throttle or a.mode == "inject":
+            ap.error("--reset-cycles needs --expect-workers without injection or I/O profile")
+        from port_v3 import PortProbe
+        probe = PortProbe(package, a.expect_workers)
+        probe.reset_cycles = a.reset_cycles
+        run = qc.run(qc.load_flow(), package, work, a.settle, a.timeout, fs=a.fs,
+                     machine_extra="reset-domains=on", probe=probe, loader=a.loader,
+                     mttcg=a.mttcg, watchdog=a.watchdog, populated=a.populated, icount=a.icount, expect_workers=a.expect_workers)
+        status = run["port_v3"]
+        passed = bool(not run["watchdog_fired"] and status.get("pass") and run["workers_match"] and not run["exceptions"]
+                      and not run.get("card_error") and run["phase"] == 4 and run["result"] == 0
+                      and len(status.get("system_resets", [])) == a.reset_cycles)
+        check = dict(status, warm_supported=passed)
+        check["pass"] = passed
+        rep = {"checks": {"c3_shutdown_warm": check}, "verdict": "PASS" if passed else "FAIL"}
+        (work / "replay.json").write_text(json.dumps(rep, indent=1))
+        print(json.dumps(rep, indent=1))
+        sys.exit(0 if passed else 1)
+    if not a.offs:
+        ap.error("--offs required for legacy incident replay")
     port_elf = find_port_elf(package, work)
     if not port_elf:
         sys.exit("port.elf not found: set FENESTRA_PORT_ELF")
@@ -494,10 +521,10 @@ def main():
              "syms": read_symbols(port_elf, work / "syms.json"), "port_elf": port_elf}
 
     flow = qc.load_flow()
-    eg, store = qc.ensure_installed(work)
+    eg, store = qc.ensure_installed(work, a.loader)
     card = work / "card.raw"
     if a.fs == "exfat":
-        flow.build_mbr_exfat(qc.package_tree(package), card)
+        flow.build_mbr_exfat(qc.package_tree(package), card, **({"populated": True} if a.populated else {}))
     else:
         qc.build_mbr_fat32(flow, qc.package_tree(package), card)
     result = run_boot(flow, package, work, a, qc.free_port(), state, eg, store, card)
@@ -529,6 +556,10 @@ def main():
         "real_camera_fields": ["LOADTIME.TXT catalog/workers/attach_total",
                                "BOOTREC.TXT timed_out, per-plugin rc/stage"],
     }
+    if a.io_profile:
+        checks["c2_io_budget"] = qc.io_report(
+            (work / "run" / "qemu.err.log").read_text(errors="replace"),
+            rep["card_txt"].get("FENESTRA/LOADTIME.TXT"), a.io_budget)
     c7 = checks.get("c7_effect")
     if c7:
         d = diag_fields(rep["card_txt"].get("FENESTRA/DIAG.TXT"))
@@ -540,7 +571,7 @@ def main():
                            "hook word. Camera: read DIAG.TXT h265_diag/nraw_diag >= 2 s after "
                            "clicking.")
     sd = checks.get("c3_shutdown_warm") or {}
-    sd["warm_supported"] = False  # system_reset keeps DRAM in QEMU; no package comes back to phase 4
+    sd["warm_supported"] = None  # legacy replay checks undo only
     sd["has_page_undo"] = "k_page_undo" in state["syms"]
     sd["pass"] = (sd.get("shutdown", {}).get("ok") is True and sd.get("phase_after") == 0
                   and sd.get("ctrl_after_zero") is True and sd["has_page_undo"]

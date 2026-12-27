@@ -26,6 +26,14 @@ param(
     [string]$Work = (Join-Path $env:TEMP ('z63-replay-' + [IO.Path]::GetFileName(([IO.Path]::GetFullPath($Pkg).TrimEnd('\'))))),
     [int]$TimeoutSec = 120,
     [string]$Mode = 'default',
+    [ValidateRange(0,10)][int]$ResetCycles = 0,
+    [int]$ExpectWorkers,
+    [string]$Loader,
+    [switch]$MTTCG,
+    [double]$Watchdog,
+    [switch]$Populated,
+    [ValidateSet('trace', 'delay')][string]$IoProfile,
+    [string]$IoBudget,
     [string]$CardThrottle = '',
     [switch]$Full,
     [string]$Red = '',
@@ -33,9 +41,13 @@ param(
     [switch]$Keep
 )
 $ErrorActionPreference = 'Stop'
+if ($ResetCycles -and ($Full -or $CardThrottle)) { throw 'Run reset cycles separately from Full or CardThrottle' }
+foreach ($path in @($Pkg, $Work, $Loader, $Offs, $Red, $Green)) {
+    if ($path -and [IO.Path]::GetFullPath($path) -match '^(?:[Ee]:|\\)') { throw 'Expected a local path' }
+}
 $Python = if ($env:FENESTRA_PYTHON) { $env:FENESTRA_PYTHON } else { (Get-Command python -ErrorAction SilentlyContinue).Source }
 if (-not $Python) { throw "python not found, set FENESTRA_PYTHON" }
-if (-not $Offs) { throw "port layout JSON required: -Offs <offs.json> (tools\port_offs.py) or FENESTRA_PORT_OFFS" }
+if (-not $Offs -and -not $ResetCycles) { throw "port layout JSON required: -Offs <offs.json> (tools\port_offs.py) or FENESTRA_PORT_OFFS" }
 $LockPath = if ($env:FENESTRA_QEMU_LOCK) { $env:FENESTRA_QEMU_LOCK } else { Join-Path $env:TEMP 'qemu-z63.lock' }
 
 function Assert-Pkg([string]$p) {
@@ -82,7 +94,15 @@ function Invoke-Replay([string]$pkg, [string]$work, [string]$mode) {
     $null = Assert-Pkg $pkg
     New-Item -ItemType Directory -Path $work -Force | Out-Null
     $pyArgs = @('-B', (Join-Path $PSScriptRoot 'replay_incidents.py'), '--pkg', $pkg, '--work', $work,
-        '--offs', $Offs, '--timeout', [string]$TimeoutSec, '--icount', '0', '--mode', $mode)
+        '--timeout', [string]$TimeoutSec, '--mode', $mode)
+    if ($Offs) { $pyArgs += @('--offs', $Offs) }
+    if ($Loader) { $pyArgs += @('--loader', $Loader) }
+    if ($ResetCycles) { $pyArgs += @('--reset-cycles', [string]$ResetCycles, '--expect-workers', [string]$ExpectWorkers) }
+    if ($MTTCG) { $pyArgs += '--mttcg' }
+    if ($Watchdog) { $pyArgs += @('--watchdog', [string]$Watchdog) }
+    if ($Populated) { $pyArgs += '--populated' }
+    if ($IoProfile) { $pyArgs += @('--io-profile', $IoProfile) }
+    if ($IoBudget) { $pyArgs += @('--io-budget', $IoBudget) }
     if ($CardThrottle) { $pyArgs += @('--card-throttle', $CardThrottle) }
     $token = Enter-Lock $pkg
     try {

@@ -322,11 +322,62 @@ void z63_li_wait_tick(void *opaque)
 }
 
 
+static bool z63_get_domains(Object *obj, Error **errp)
+{
+    return NIKON_Z63(obj)->reset_domains;
+}
+
+static void z63_set_domains(Object *obj, bool value, Error **errp)
+{
+    NIKON_Z63(obj)->reset_domains = value;
+}
+
+static void z63_reset_domains(NikonZ63State *s)
+{
+    uint8_t *dram = memory_region_get_ram_ptr(&s->dram);
+    uint8_t *rom = memory_region_get_ram_ptr(&s->rom);
+    uint8_t *sram = memory_region_get_ram_ptr(&s->work_sram);
+
+    if (!s->boot_sram) {
+        s->boot_sram = g_memdup2(sram, Z63_WORK_SRAM_SIZE);
+        return;
+    }
+    /* The loader stages these windows only at machine creation. Retain
+     * the body flag and external buffer, drop the RTOS and its page tables. */
+    uint8_t flag = dram[Z63_LOADER_BOOT_FLAG - Z63_DRAM_BASE];
+    memset(dram, 0, Z63_DRAM_SIZE);
+    dram[Z63_LOADER_BOOT_FLAG - Z63_DRAM_BASE] = flag;
+    memcpy(sram, s->boot_sram, Z63_WORK_SRAM_SIZE);
+    memset(memory_region_get_ram_ptr(&s->mailbox), 0, Z63_MAILBOX_SIZE);
+    memset(s->gpio_config, 0, sizeof(s->gpio_config));
+    memset(s->gpio_poll_count, 0, sizeof(s->gpio_poll_count));
+    memset(s->reset_word, 0, sizeof(s->reset_word));
+    s->release_status = 0;
+    s->cpustat_last = 0;
+    if (s->image_in_dram) {
+        for (size_t i = 0; i < ARRAY_SIZE(z63_image_in_dram); i++) {
+            const Z63ImagePlacement *w = &z63_image_in_dram[i];
+            memcpy(dram + (w->pa - Z63_DRAM_BASE),
+                   rom + (w->va - Z63_IMAGE_WINDOW_BASE), w->len);
+        }
+    }
+    error_report("Z63_RESET epoch=%u retained=%u", ++s->reset_epoch, flag);
+}
+
 void z63_machine_reset(MachineState *machine, ResetType type)
 {
     NikonZ63State *s = NIKON_Z63(machine);
 
+    if (s->reset_domains) {
+        z63_reset_domains(s);
+    }
     qemu_devices_reset(type);
+    if (s->reset_domains && s->reset_epoch) {
+        for (unsigned i = 0; i < machine->smp.cpus; i++) {
+            cpu_reset(CPU(s->cpu[i]));
+        }
+        error_report("Z63_RESET cpu0=0x%" PRIx64, s->cpu[0]->env.pc);
+    }
     if (!(s->li_ready && s->cpu3_entry != 0 && machine->smp.cpus > 3)) {
         return;
     }
@@ -599,6 +650,8 @@ void z63_machine_class_init(ObjectClass *oc, const void *data)
         "A USB cable with VBUS in the camera's USB-C port (GPIO port 14 "
         "bit 10): on or off; settable at run time with qom-set. On by "
         "default when usbip= is given.");
+    object_class_property_add_bool(oc, "reset-domains", z63_get_domains,
+                                   z63_set_domains);
     object_class_property_add_bool(oc, "body-resume",
                                    z63_prop_get_body_resume,
                                    z63_prop_set_body_resume);
